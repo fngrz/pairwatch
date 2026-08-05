@@ -11,7 +11,10 @@ const initialTheme = (): Theme => {
 };
 const N = 120; // canvas rolling window (≈60s @ 500ms)
 
-export interface Series { bid: number[]; ask: number[]; }
+/** one chart line per (venue, pair): the venue's MID delta vs the pair's CEX
+ *  reference mid, in bps ((bidBps+askBps)/2; a one-sided quote contributes its
+ *  real side rather than fabricating a mid). */
+export interface Series { mid: number[]; }
 
 interface UiState {
   theme: Theme;
@@ -117,13 +120,12 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
         const r = rowFor(q, id, pair, size);
         if (!r) continue;
         const key = comboKey(id, pair);
-        // buffers hold BPS DELTAS vs the pair's CEX mid — that's what the chart
-        // plots, and it's what makes multiple pairs comparable on one axis.
-        // push each side independently: a one-sided quote contributes only its
-        // real line — never a 0 that would wreck the scale or the percentiles.
-        const s = (seriesRef.current[key] ??= { bid: [], ask: [] });
-        if (r.bidPx > 0) { s.bid.push(r.bidBps); if (s.bid.length > N) s.bid.shift(); }
-        if (r.askPx > 0) { s.ask.push(r.askBps); if (s.ask.length > N) s.ask.shift(); }
+        // buffers hold the venue's MID delta vs the pair's CEX mid (bps) — one
+        // line per combo. A one-sided quote contributes its real side rather
+        // than a fabricated mid.
+        const s = (seriesRef.current[key] ??= { mid: [] });
+        const mid = r.bidPx > 0 && r.askPx > 0 ? (r.bidBps + r.askBps) / 2 : r.bidPx > 0 ? r.bidBps : r.askPx > 0 ? r.askBps : null;
+        if (mid != null) { s.mid.push(mid); if (s.mid.length > N) s.mid.shift(); }
         // only a real, full-size two-sided quote feeds the spread distribution —
         // a partial or one-sided quote is not executable at the requested
         // notional, so it must not skew the stats.
@@ -149,7 +151,7 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
     // stable) so `d.series` — captured in the api memo — can never point at a stale
     // pre-reseed object. Clear every buffer, drop de-selected combos, then refill.
     const S = seriesRef.current, SM = samplesRef.current;
-    for (const k of keys) { const s = (S[k] ??= { bid: [], ask: [] }); s.bid.length = 0; s.ask.length = 0; (SM[k] ??= []).length = 0; }
+    for (const k of keys) { const s = (S[k] ??= { mid: [] }); s.mid.length = 0; (SM[k] ??= []).length = 0; }
     for (const k of Object.keys(S)) if (!keys.includes(k)) delete S[k];
     for (const k of Object.keys(SM)) if (!keys.includes(k)) delete SM[k];
     if (q) {
@@ -158,12 +160,11 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
           const r = rowFor(q, id, pair, size);
           if (!r) continue;
           const k = comboKey(id, pair);
-          for (let i = 0; i < N; i++) {
-            // flat pre-fill fallback (no jitter) — holds the scale correct until the
-            // real history lands; real streaming quotes step it (no smoothing).
-            if (r.bidPx > 0) S[k].bid.push(r.bidBps);
-            if (r.askPx > 0) S[k].ask.push(r.askBps);
-          }
+          const mid = r.bidPx > 0 && r.askPx > 0 ? (r.bidBps + r.askBps) / 2 : r.bidPx > 0 ? r.bidBps : r.askPx > 0 ? r.askBps : null;
+          if (mid == null) continue;
+          // flat pre-fill fallback (no jitter) — holds the scale correct until the
+          // real history lands; real streaming quotes step it (no smoothing).
+          for (let i = 0; i < N; i++) S[k].mid.push(mid);
         }
       }
     }
@@ -187,14 +188,14 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
       for (const { pair, hist } of hists) {
         if (!hist.length) continue; // keep this pair's flat pre-fill
         any = true;
-        for (const id of idsRef.current) { const k = comboKey(id, pair); const s = (S[k] ??= { bid: [], ask: [] }); s.bid.length = 0; s.ask.length = 0; (SM[k] ??= []).length = 0; }
+        for (const id of idsRef.current) { const k = comboKey(id, pair); const s = (S[k] ??= { mid: [] }); s.mid.length = 0; (SM[k] ??= []).length = 0; }
         for (const q of hist) {
           for (const r of q.rows) {
             if (!ids.has(r.venueId)) continue;
             const k = comboKey(r.venueId, pair);
-            const s = (S[k] ??= { bid: [], ask: [] });
-            if (r.bidPx > 0) { s.bid.push(r.bidBps); if (s.bid.length > N) s.bid.shift(); }
-            if (r.askPx > 0) { s.ask.push(r.askBps); if (s.ask.length > N) s.ask.shift(); }
+            const s = (S[k] ??= { mid: [] });
+            const mid = r.bidPx > 0 && r.askPx > 0 ? (r.bidBps + r.askBps) / 2 : r.bidPx > 0 ? r.bidBps : r.askPx > 0 ? r.askBps : null;
+            if (mid != null) { s.mid.push(mid); if (s.mid.length > N) s.mid.shift(); }
             if (!r.oneSided && r.filledFull && r.bidPx > 0 && r.askPx > 0) {
               const smp = (SM[k] ??= []);
               smp.push(r.spreadBps);
@@ -208,8 +209,7 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
         for (const id of idsRef.current) {
           const s = S[comboKey(id, pair)];
           if (!s) continue;
-          if (s.bid.length && s.bid.length < N) s.bid.unshift(...Array(N - s.bid.length).fill(s.bid[0]));
-          if (s.ask.length && s.ask.length < N) s.ask.unshift(...Array(N - s.ask.length).fill(s.ask[0]));
+          if (s.mid.length && s.mid.length < N) s.mid.unshift(...Array(N - s.mid.length).fill(s.mid[0]));
         }
       }
       if (any) setFrame((f) => f + 1);

@@ -175,7 +175,7 @@ export function ExecutionTab() {
       <div style={{ padding: '18px 18px 10px' }}>
         <div style={{ fontSize: 14, fontWeight: 600, letterSpacing: '.06em' }}>REALTIME EXECUTION COMPARISON</div>
         <div style={{ fontSize: 11, color: C.dim3, marginTop: 6, lineHeight: 1.55, maxWidth: 880 }}>
-          Last 60s of quotes for the selected pairs at the chosen notional, as <span style={{ color: C.text3 }}>deltas vs the {refName} reference mid (bps)</span> — 0 is the CEX fair price, asks sit above, bids below.{' '}
+          Last 60s of quotes for the selected pairs at the chosen notional, as <span style={{ color: C.text3 }}>one line per venue: its mid delta vs the {refName} reference mid (bps)</span> — 0 is the CEX fair price.{' '}
           <span style={{ color: C.text3 }}>{refName}</span> walks its live book for the same size and overlays the taker fee ({taker} bps each side) — realized-vs-realized.
         </div>
       </div>
@@ -229,8 +229,8 @@ export function ExecutionTab() {
 
       {/* QUOTE — delta vs CEX */}
       <Panel style={{ margin: '0 18px 14px' }}>
-        <PanelHead icon="~" title="DELTA_VS_CEX" sub={`${pairsLabel} · ${sizeLabel(size)} · last 60s · bps vs ${refName} mid`}
-          right={<div style={{ fontSize: 9, color: C.faint2 }}>{d.grouped ? 'color = chain · line type = venue type · asks above 0, bids below' : 'solid = ask · dashed = bid'} · ★ = tightest</div>} />
+        <PanelHead icon="~" title="DELTA_VS_CEX" sub={`${pairsLabel} · ${sizeLabel(size)} · last 60s · mid delta vs ${refName} (bps)`}
+          right={<div style={{ fontSize: 9, color: C.faint2 }}>one line per venue = mid vs CEX{d.grouped ? ' · color = chain · line type = venue type' : ''} · ★ = tightest</div>} />
         <div style={{ display: 'flex', flexDirection: mobile ? 'column' : 'row', alignItems: mobile ? 'stretch' : 'flex-start', padding: '8px 8px 4px' }}>
           <div style={{ flex: 1, minWidth: 0 }}>
             <QuoteCanvas combos={combos} colorOf={comboColor} />

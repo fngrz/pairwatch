@@ -1,22 +1,21 @@
 import { useEffect, useRef } from 'react';
 import { useDashboard } from '../store';
-import { hexA, CH, KIND_DASH } from '../theme';
+import { CH, KIND_DASH } from '../theme';
 import type { Combo } from '../tabs/Execution';
 
 const N = 120;
 
 /**
- * Streaming DELTA-vs-CEX chart — a STEP (staircase) chart of each combo's
- * bid/ask in bps relative to its pair's CEX reference mid (0 = CEX fair
- * price; asks step above, bids below). Because the axis is bps, every
- * selected pair overlays comparably on one plot.
+ * Streaming DELTA-vs-CEX chart — a STEP (staircase) chart with ONE line per
+ * (venue, pair): the venue's mid delta vs its pair's CEX reference mid, in bps
+ * (0 = CEX fair price). Because the axis is bps, every selected pair overlays
+ * comparably on one plot.
  *
  * Styling modes:
- *  - default: color = venue color; ask solid, bid dashed (house encoding).
- *  - grouped: color = CHAIN color (CEX reference keeps its own gold) and the
- *    line TYPE encodes the venue KIND (AMM solid · PropAMM dashed · CLOB
- *    dotted · vault dash-dot); side is implied by sign, so both lines of one
- *    venue share the kind's dash pattern.
+ *  - default: color = venue color, solid lines.
+ *  - grouped: color = CHAIN color (the CEX reference keeps its own gold) and
+ *    the line TYPE encodes the venue KIND (AMM solid · PropAMM dashed · CLOB
+ *    dotted · vault dash-dot).
  *
  * Repaint is driven by the data cadence (`d.frame`) plus a mount rAF +
  * setTimeout backup for late layout and a resize handler; the canvas ref
@@ -51,8 +50,7 @@ export function QuoteCanvas({ combos, colorOf }: { combos: Combo[]; colorOf: (c:
     for (const c of combos) {
       const s = d.series[c.key];
       if (!s) continue;
-      for (const p of s.bid) { if (p < mn) mn = p; if (p > mx) mx = p; }
-      for (const p of s.ask) { if (p < mn) mn = p; if (p > mx) mx = p; }
+      for (const p of s.mid) { if (p < mn) mn = p; if (p > mx) mx = p; }
     }
     if (!isFinite(mn) || mn === mx) return;
     // always include 0 (the CEX mid) in the scale — it's the chart's anchor.
@@ -101,45 +99,17 @@ export function QuoteCanvas({ combos, colorOf }: { combos: Combo[]; colorOf: (c:
       });
     };
 
-    // FILLS first — widest-spread band underneath so tighter combos stay legible.
-    const spreadOf = (c: Combo) => {
-      const r = d.quotes?.rows.find((x) => x.venueId === c.v.id && x.market === c.pair && x.sizeUsd === d.size);
-      return r ? Math.abs(r.spreadBps) : Infinity;
-    };
-    const byW = [...combos].sort((a, b) => spreadOf(b) - spreadOf(a));
-    for (const c of byW) {
-      const s = d.series[c.key];
-      if (!s) continue;
-      const n = Math.min(s.ask.length, s.bid.length);
-      if (n < 2) continue;
-      ctx.beginPath();
-      ctx.moveTo(X(0), Y(s.ask[0]));
-      for (let i = 1; i < n; i++) { ctx.lineTo(X(i), Y(s.ask[i - 1])); ctx.lineTo(X(i), Y(s.ask[i])); }
-      ctx.lineTo(X(n - 1), Y(s.bid[n - 1]));
-      for (let i = n - 1; i > 0; i--) { ctx.lineTo(X(i - 1), Y(s.bid[i])); ctx.lineTo(X(i - 1), Y(s.bid[i - 1])); }
-      ctx.closePath();
-      ctx.fillStyle = hexA(colorOf(c), c.v.role === 'baseline' ? ch.ribbonB : ch.ribbon); ctx.fill();
-    }
-
-    // STROKES on top.
     for (const c of combos) {
       const s = d.series[c.key];
-      if (!s) continue;
-      const bench = c.v.role === 'baseline';
+      if (!s || s.mid.length < 2) continue;
       ctx.strokeStyle = colorOf(c);
-      if (d.grouped) {
-        // grouped: kind dash on BOTH sides (side implied by sign vs the 0 line);
-        // the CEX reference keeps solid gold.
-        const dash = c.v.role === 'reference' ? [] : (KIND_DASH[c.v.kind] ?? []);
-        ctx.setLineDash(dash);
-        if (s.ask.length >= 2) { ctx.lineWidth = bench ? 1.9 : 1.5; stepPath(s.ask); ctx.stroke(); }
-        if (s.bid.length >= 2) { ctx.lineWidth = bench ? 1.4 : 1.2; stepPath(s.bid); ctx.stroke(); }
-        ctx.setLineDash([]);
-      } else {
-        // default: solid ask, dashed bid (house encoding).
-        if (s.ask.length >= 2) { ctx.lineWidth = bench ? 1.9 : 1.5; ctx.setLineDash([]); stepPath(s.ask); ctx.stroke(); }
-        if (s.bid.length >= 2) { ctx.lineWidth = bench ? 1.4 : 1.1; ctx.setLineDash([3, 3]); stepPath(s.bid); ctx.stroke(); ctx.setLineDash([]); }
-      }
+      // grouped: kind dash (CEX reference stays solid gold); default: solid.
+      const dash = d.grouped && c.v.role !== 'reference' ? (KIND_DASH[c.v.kind] ?? []) : [];
+      ctx.setLineDash(dash);
+      ctx.lineWidth = c.v.role === 'baseline' ? 1.9 : 1.5;
+      stepPath(s.mid);
+      ctx.stroke();
+      ctx.setLineDash([]);
     }
   };
 
