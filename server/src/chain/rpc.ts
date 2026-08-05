@@ -27,7 +27,7 @@ function buildChain(spec: ChainSpec): ChainContext {
   const breaker = new RpcBreaker();
 
   const viemChain = defineChain({
-    id: spec.evmId,
+    id: spec.evmId!,
     name: spec.name,
     nativeCurrency: { name: spec.nativeSymbol, symbol: spec.nativeSymbol, decimals: 18 },
     rpcUrls: { default: { http: [rpc.http] } },
@@ -60,12 +60,12 @@ function buildChain(spec: ChainSpec): ChainContext {
     client,
     rpcStatus: () => breaker.status(),
     onRpcEvent: (cb) => breaker.subscribe((n) => cb({ ...n, chain: spec.id })),
-    probe: () => breaker.verify(spec.evmId),
+    probe: () => breaker.verify(spec.evmId!),
   };
 }
 
 const contexts = new Map<ChainId, ChainContext>();
-for (const id of CHAIN_IDS) contexts.set(id, buildChain(CHAINS[id]));
+for (const id of CHAIN_IDS) if (CHAINS[id].vm === 'evm') contexts.set(id, buildChain(CHAINS[id]));
 
 export function chainContext(id: ChainId): ChainContext {
   const ctx = contexts.get(id);

@@ -1,7 +1,7 @@
-import { parseAbi } from 'viem';
+import { getAddress, parseAbi } from 'viem';
 import type { ChainId, QuoteRow, VenueMeta } from '@shared';
 import { PAIRS, TOKENS, tokenKeyForDisplay } from '@shared';
-import type { VenueAdapter, AdapterContext } from './adapter.js';
+import { evmClient, type VenueAdapter, type AdapterContext } from './adapter.js';
 import { createQuoteOutageReporter } from './quote-health.js';
 
 /**
@@ -51,14 +51,14 @@ const quoterAbi = parseAbi([
 
 /** venue color per chain — distinct in both themes (Uniswap pink family,
  *  shifted per chain so co-plotted lines stay tellable-apart). */
-const COLORS: Record<ChainId, { light: string; dark: string }> = {
+const COLORS: Partial<Record<ChainId, { light: string; dark: string }>> = {
   arbitrum: { light: '#C2185B', dark: '#FF54A8' },
   base: { light: '#7B1FA2', dark: '#CE93D8' },
   bsc: { light: '#B26A00', dark: '#FFB74D' },
 };
 
 /** v3 deploy day per chain (display anchor only in execution-only scope). */
-const SINCE: Record<ChainId, string> = {
+const SINCE: Partial<Record<ChainId, string>> = {
   arbitrum: '2021-06-01',
   base: '2023-08-09',
   bsc: '2023-03-10',
@@ -76,7 +76,7 @@ interface UniMarket {
 function legFor(displaySym: string, chain: ChainId): { addr: `0x${string}`; dec: number; tok: string } | undefined {
   const key = tokenKeyForDisplay(displaySym);
   const dep = TOKENS[key]?.deployments[chain];
-  return dep ? { addr: dep.address, dec: dep.decimals, tok: key } : undefined;
+  return dep ? { addr: getAddress(dep.address.toLowerCase()), dec: dep.decimals, tok: key } : undefined;
 }
 
 export function createUniswapV3Adapter(chain: ChainId): VenueAdapter {
@@ -85,7 +85,7 @@ export function createUniswapV3Adapter(chain: ChainId): VenueAdapter {
   const meta: VenueMeta = {
     id: `uniswap-v3-${chain}`,
     name: 'Uniswap v3',
-    color: COLORS[chain],
+    color: COLORS[chain]!,
     kind: 'amm',
     role: 'venue',
     chain,
@@ -99,6 +99,7 @@ export function createUniswapV3Adapter(chain: ChainId): VenueAdapter {
     venues: () => [meta],
 
     async discover(ctx: AdapterContext) {
+      const client = evmClient(ctx);
       type Cand = { market: string; fee: number; base: NonNullable<ReturnType<typeof legFor>>; quote: NonNullable<ReturnType<typeof legFor>> };
       const cands: Cand[] = [];
       for (const pair of PAIRS) {
@@ -108,7 +109,7 @@ export function createUniswapV3Adapter(chain: ChainId): VenueAdapter {
         for (const fee of TIERS) cands.push({ market: pair.symbol, fee, base, quote });
       }
       if (!cands.length) { markets = []; return; }
-      const poolRes = await ctx.client.multicall({
+      const poolRes = await client.multicall({
         contracts: cands.map((c) => ({
           address: dep.factory, abi: factoryAbi, functionName: 'getPool' as const,
           args: [c.base.addr, c.quote.addr, c.fee] as const,
@@ -122,7 +123,7 @@ export function createUniswapV3Adapter(chain: ChainId): VenueAdapter {
         if (pool && pool !== '0x0000000000000000000000000000000000000000') existing.push({ cand: cands[i], pool });
       });
       if (!existing.length) { markets = []; ctx.note('venue.discovery', `Uniswap v3 (${chain}): no pools for any registered pair`); return; }
-      const liqRes = await ctx.client.multicall({
+      const liqRes = await client.multicall({
         contracts: existing.map((e) => ({ address: e.pool, abi: poolAbi, functionName: 'liquidity' as const })),
         allowFailure: true,
       });
@@ -143,7 +144,7 @@ export function createUniswapV3Adapter(chain: ChainId): VenueAdapter {
         ];
       });
       const probeRes = probeCalls.length
-        ? await ctx.client.multicall({ contracts: probeCalls.map(({ _e, _side, _in, ...c }) => c) as any, allowFailure: true })
+        ? await client.multicall({ contracts: probeCalls.map(({ _e, _side, _in, ...c }) => c) as any, allowFailure: true })
         : [];
       const spreadByPool = new Map<`0x${string}`, { ask?: number; bid?: number }>();
       probeCalls.forEach((c, i) => {
@@ -180,6 +181,7 @@ export function createUniswapV3Adapter(chain: ChainId): VenueAdapter {
     },
 
     async quote(ctx: AdapterContext, sizesUsd: readonly number[]): Promise<QuoteRow[]> {
+      const client = evmClient(ctx);
       if (!markets.length) return [];
       type Leg = { m: UniMarket; size: number; side: 'buy' | 'sell'; inHuman: number };
       const legs: Leg[] = [];
@@ -199,7 +201,7 @@ export function createUniswapV3Adapter(chain: ChainId): VenueAdapter {
       }
       if (!calls.length) return [];
       // quoter sims are gas-heavy — keep each aggregate comfortably under call caps
-      const qRes = await ctx.client.multicall({ contracts: calls, allowFailure: true, batchSize: 4096 });
+      const qRes = await client.multicall({ contracts: calls, allowFailure: true, batchSize: 4096 });
       if (reportOutage(ctx, qRes)) return [];
 
       const rowByKey = new Map<string, QuoteRow>();

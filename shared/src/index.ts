@@ -10,13 +10,16 @@
 // Chains
 // ──────────────────────────────────────────────────────────────────────────
 
-export type ChainId = 'arbitrum' | 'base' | 'bsc';
+export type ChainId = 'arbitrum' | 'base' | 'bsc' | 'solana';
 
 export interface ChainSpec {
   id: ChainId;
   name: string;
-  /** numeric EVM chain id (boot sanity-checked against every RPC endpoint). */
-  evmId: number;
+  /** which VM family — decides the RPC client the core builds for the chain. */
+  vm: 'evm' | 'svm';
+  /** numeric EVM chain id (boot sanity-checked against every RPC endpoint);
+   *  absent for non-EVM chains. */
+  evmId?: number;
   /** native gas token symbol (display only). */
   nativeSymbol: string;
   /** default public RPC — rate-limited but keyless; override per chain via
@@ -28,9 +31,10 @@ export interface ChainSpec {
 }
 
 export const CHAINS: Record<ChainId, ChainSpec> = {
-  arbitrum: { id: 'arbitrum', name: 'Arbitrum', evmId: 42161, nativeSymbol: 'ETH', publicRpc: 'https://arb1.arbitrum.io/rpc', backupRpc: 'https://arbitrum-one-rpc.publicnode.com' },
-  base: { id: 'base', name: 'Base', evmId: 8453, nativeSymbol: 'ETH', publicRpc: 'https://mainnet.base.org', backupRpc: 'https://base-rpc.publicnode.com' },
-  bsc: { id: 'bsc', name: 'BNB Chain', evmId: 56, nativeSymbol: 'BNB', publicRpc: 'https://bsc-dataseed.bnbchain.org', backupRpc: 'https://bsc-rpc.publicnode.com' },
+  arbitrum: { id: 'arbitrum', name: 'Arbitrum', vm: 'evm', evmId: 42161, nativeSymbol: 'ETH', publicRpc: 'https://arb1.arbitrum.io/rpc', backupRpc: 'https://arbitrum-one-rpc.publicnode.com' },
+  base: { id: 'base', name: 'Base', vm: 'evm', evmId: 8453, nativeSymbol: 'ETH', publicRpc: 'https://mainnet.base.org', backupRpc: 'https://base-rpc.publicnode.com' },
+  bsc: { id: 'bsc', name: 'BNB Chain', vm: 'evm', evmId: 56, nativeSymbol: 'BNB', publicRpc: 'https://bsc-dataseed.bnbchain.org', backupRpc: 'https://bsc-rpc.publicnode.com' },
+  solana: { id: 'solana', name: 'Solana', vm: 'svm', nativeSymbol: 'SOL', publicRpc: 'https://api.mainnet-beta.solana.com', backupRpc: 'https://solana-rpc.publicnode.com' },
 };
 
 export const CHAIN_IDS = Object.keys(CHAINS) as ChainId[];
@@ -79,7 +83,8 @@ export interface VenueMeta {
 // ──────────────────────────────────────────────────────────────────────────
 
 export interface TokenDeployment {
-  address: `0x${string}`;
+  /** EVM: 0x-hex ERC-20 address. Solana: base58 mint. */
+  address: string;
   decimals: number;
 }
 
@@ -104,6 +109,13 @@ export const TOKENS: Record<string, TokenInfo> = {
       arbitrum: { address: '0xaf88d065e77c8cC2239327C5EDb3A432268e5831', decimals: 6 }, // Circle-native
       base: { address: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913', decimals: 6 },     // Circle-native
       bsc: { address: '0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d', decimals: 18 },     // Binance-Peg
+      solana: { address: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v', decimals: 6 }, // Circle-native
+    },
+  },
+  WSOL: {
+    symbol: 'wSOL', stable: false,
+    deployments: {
+      solana: { address: 'So11111111111111111111111111111111111111112', decimals: 9 },
     },
   },
   WETH: {
@@ -168,6 +180,7 @@ export const ASSETS: Record<string, AssetSpec> = {
   ETH: { key: 'ETH', symbol: 'ETH', token: 'WETH', cex: 'binance', cexSymbol: 'ETHUSDT' },
   BTC: { key: 'BTC', symbol: 'BTC', token: 'WBTC', cex: 'binance', cexSymbol: 'BTCUSDT', wrapBasisSymbol: 'WBTCBTC' },
   BNB: { key: 'BNB', symbol: 'BNB', token: 'WBNB', cex: 'binance', cexSymbol: 'BNBUSDT' },
+  SOL: { key: 'SOL', symbol: 'SOL', token: 'WSOL', cex: 'binance', cexSymbol: 'SOLUSDT' },
 };
 
 /** A tracked market: a base asset vs a stable quote. `symbol` is the display
@@ -193,6 +206,7 @@ export const PAIRS: Pair[] = [
   { symbol: 'cbBTC/USDC', base: 'BTC', quote: 'USDC', wrapBasisOverride: '' },
   { symbol: 'BTCB/USDC', base: 'BTC', quote: 'USDC', wrapBasisOverride: '' },
   { symbol: 'BNB/USDC', base: 'BNB', quote: 'USDC' },
+  { symbol: 'SOL/USDC', base: 'SOL', quote: 'USDC' },
 ];
 
 /** Market symbols (derived from the pair registry). */
@@ -200,7 +214,7 @@ export const MARKETS: readonly string[] = PAIRS.map((p) => p.symbol);
 export type Market = string;
 
 /** pair-symbol display leg → TOKENS key ('ETH' → WETH, 'cbBTC' → CBBTC, …). */
-export const DISPLAY_TOKEN: Record<string, string> = { ETH: 'WETH', WBTC: 'WBTC', cbBTC: 'CBBTC', BTCB: 'BTCB', BNB: 'WBNB' };
+export const DISPLAY_TOKEN: Record<string, string> = { ETH: 'WETH', WBTC: 'WBTC', cbBTC: 'CBBTC', BTCB: 'BTCB', BNB: 'WBNB', SOL: 'WSOL' };
 export function tokenKeyForDisplay(displaySym: string): string {
   return DISPLAY_TOKEN[displaySym] ?? displaySym;
 }

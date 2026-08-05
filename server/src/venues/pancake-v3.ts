@@ -1,7 +1,7 @@
 import { getAddress, parseAbi } from 'viem';
 import type { QuoteRow, VenueMeta } from '@shared';
 import { PAIRS, TOKENS, tokenKeyForDisplay } from '@shared';
-import type { VenueAdapter, AdapterContext } from './adapter.js';
+import { evmClient, type VenueAdapter, type AdapterContext } from './adapter.js';
 import { createQuoteOutageReporter } from './quote-health.js';
 
 /**
@@ -74,6 +74,7 @@ export function createPancakeV3Adapter(): VenueAdapter {
     venues: () => [meta],
 
     async discover(ctx: AdapterContext) {
+      const client = evmClient(ctx);
       type Cand = { market: string; fee: number; base: NonNullable<ReturnType<typeof legFor>>; quote: NonNullable<ReturnType<typeof legFor>> };
       const cands: Cand[] = [];
       for (const pair of PAIRS) {
@@ -83,7 +84,7 @@ export function createPancakeV3Adapter(): VenueAdapter {
         for (const fee of TIERS) cands.push({ market: pair.symbol, fee, base, quote });
       }
       if (!cands.length) { markets = []; return; }
-      const poolRes = await ctx.client.multicall({
+      const poolRes = await client.multicall({
         contracts: cands.map((c) => ({
           address: FACTORY, abi: factoryAbi, functionName: 'getPool' as const,
           args: [c.base.addr, c.quote.addr, c.fee] as const,
@@ -97,7 +98,7 @@ export function createPancakeV3Adapter(): VenueAdapter {
         if (pool && pool !== '0x0000000000000000000000000000000000000000') existing.push({ cand: cands[i], pool });
       });
       if (!existing.length) { markets = []; ctx.note('venue.discovery', `PancakeSwap v3 (${CHAIN}): no pools for any registered pair`); return; }
-      const liqRes = await ctx.client.multicall({
+      const liqRes = await client.multicall({
         contracts: existing.map((e) => ({ address: e.pool, abi: poolAbi, functionName: 'liquidity' as const })),
         allowFailure: true,
       });
@@ -115,7 +116,7 @@ export function createPancakeV3Adapter(): VenueAdapter {
         ];
       });
       const probeRes = probeCalls.length
-        ? await ctx.client.multicall({ contracts: probeCalls.map(({ _e, _side, _in, ...c }) => c) as any, allowFailure: true })
+        ? await client.multicall({ contracts: probeCalls.map(({ _e, _side, _in, ...c }) => c) as any, allowFailure: true })
         : [];
       const spreadByPool = new Map<`0x${string}`, { ask?: number; bid?: number }>();
       probeCalls.forEach((c, i) => {
@@ -152,6 +153,7 @@ export function createPancakeV3Adapter(): VenueAdapter {
     },
 
     async quote(ctx: AdapterContext, sizesUsd: readonly number[]): Promise<QuoteRow[]> {
+      const client = evmClient(ctx);
       if (!markets.length) return [];
       type Leg = { m: PancakeMarket; size: number; side: 'buy' | 'sell'; inHuman: number };
       const legs: Leg[] = [];
@@ -171,7 +173,7 @@ export function createPancakeV3Adapter(): VenueAdapter {
       }
       if (!calls.length) return [];
       // quoter sims are gas-heavy — keep each aggregate comfortably under call caps
-      const qRes = await ctx.client.multicall({ contracts: calls, allowFailure: true, batchSize: 4096 });
+      const qRes = await client.multicall({ contracts: calls, allowFailure: true, batchSize: 4096 });
       if (reportOutage(ctx, qRes)) return [];
 
       const rowByKey = new Map<string, QuoteRow>();

@@ -1,7 +1,7 @@
-import { parseAbi } from 'viem';
+import { getAddress, parseAbi } from 'viem';
 import type { QuoteRow, VenueMeta } from '@shared';
 import { PAIRS, TOKENS, tokenKeyForDisplay } from '@shared';
-import type { VenueAdapter, AdapterContext } from './adapter.js';
+import { evmClient, type VenueAdapter, type AdapterContext } from './adapter.js';
 import { createQuoteOutageReporter } from './quote-health.js';
 
 /**
@@ -59,7 +59,7 @@ interface AeroMarket {
 function legFor(displaySym: string): { addr: `0x${string}`; dec: number; tok: string } | undefined {
   const key = tokenKeyForDisplay(displaySym);
   const dep = TOKENS[key]?.deployments.base;
-  return dep ? { addr: dep.address, dec: dep.decimals, tok: key } : undefined;
+  return dep ? { addr: getAddress(dep.address.toLowerCase()), dec: dep.decimals, tok: key } : undefined;
 }
 
 export function createAerodromeAdapter(): VenueAdapter {
@@ -81,6 +81,7 @@ export function createAerodromeAdapter(): VenueAdapter {
     venues: () => [meta],
 
     async discover(ctx: AdapterContext) {
+      const client = evmClient(ctx);
       type Cand = { market: string; tickSpacing: number; base: NonNullable<ReturnType<typeof legFor>>; quote: NonNullable<ReturnType<typeof legFor>> };
       const cands: Cand[] = [];
       for (const pair of PAIRS) {
@@ -90,7 +91,7 @@ export function createAerodromeAdapter(): VenueAdapter {
         for (const tickSpacing of TICK_SPACINGS) cands.push({ market: pair.symbol, tickSpacing, base, quote });
       }
       if (!cands.length) { markets = []; return; }
-      const poolRes = await ctx.client.multicall({
+      const poolRes = await client.multicall({
         contracts: cands.map((c) => ({
           address: FACTORY, abi: factoryAbi, functionName: 'getPool' as const,
           args: [c.base.addr, c.quote.addr, c.tickSpacing] as const,
@@ -104,7 +105,7 @@ export function createAerodromeAdapter(): VenueAdapter {
         if (pool && pool !== '0x0000000000000000000000000000000000000000') existing.push({ cand: cands[i], pool });
       });
       if (!existing.length) { markets = []; ctx.note('venue.discovery', 'Aerodrome: no Slipstream pools for any registered pair'); return; }
-      const liqRes = await ctx.client.multicall({
+      const liqRes = await client.multicall({
         contracts: existing.map((e) => ({ address: e.pool, abi: poolAbi, functionName: 'liquidity' as const })),
         allowFailure: true,
       });
@@ -125,7 +126,7 @@ export function createAerodromeAdapter(): VenueAdapter {
         ];
       });
       const probeRes = probeCalls.length
-        ? await ctx.client.multicall({ contracts: probeCalls.map(({ _e, _side, _in, ...c }) => c) as any, allowFailure: true })
+        ? await client.multicall({ contracts: probeCalls.map(({ _e, _side, _in, ...c }) => c) as any, allowFailure: true })
         : [];
       const spreadByPool = new Map<`0x${string}`, { ask?: number; bid?: number }>();
       probeCalls.forEach((c, i) => {
@@ -154,7 +155,7 @@ export function createAerodromeAdapter(): VenueAdapter {
       // Slipstream fees come from a per-pool fee module, not the pool key —
       // read fee() (pips) off each winner so feeBps reflects the live rate.
       const picked = [...best.values()];
-      const feeRes = await ctx.client.multicall({
+      const feeRes = await client.multicall({
         contracts: picked.map((p) => ({ address: p.pool, abi: poolAbi, functionName: 'fee' as const })),
         allowFailure: true,
       });
@@ -170,6 +171,7 @@ export function createAerodromeAdapter(): VenueAdapter {
     },
 
     async quote(ctx: AdapterContext, sizesUsd: readonly number[]): Promise<QuoteRow[]> {
+      const client = evmClient(ctx);
       if (!markets.length) return [];
       type Leg = { m: AeroMarket; size: number; side: 'buy' | 'sell'; inHuman: number };
       const legs: Leg[] = [];
@@ -189,7 +191,7 @@ export function createAerodromeAdapter(): VenueAdapter {
       }
       if (!calls.length) return [];
       // quoter sims are gas-heavy — keep each aggregate comfortably under call caps
-      const qRes = await ctx.client.multicall({ contracts: calls, allowFailure: true, batchSize: 4096 });
+      const qRes = await client.multicall({ contracts: calls, allowFailure: true, batchSize: 4096 });
       if (reportOutage(ctx, qRes)) return [];
 
       const rowByKey = new Map<string, QuoteRow>();

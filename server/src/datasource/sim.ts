@@ -15,7 +15,7 @@ import { venueMeta, validateRegistry } from '../venues/registry.js';
  */
 
 /** Rough synthetic USD prices per base asset (dev only). */
-const ASSET_PX: Record<string, number> = { BTC: 98000, ETH: 3500, BNB: 620 };
+const ASSET_PX: Record<string, number> = { BTC: 98000, ETH: 3500, BNB: 620, SOL: 150 };
 
 interface Param { offset: number; half: number; slip: number }
 
@@ -31,7 +31,7 @@ export class SimDataSource extends BaseSource {
   private notes = new NoteBuffer();
 
   private px: Record<string, number> = { ...ASSET_PX };
-  private blocks: Record<string, number> = { arbitrum: 393_000_000, base: 36_500_000, bsc: 55_400_000 };
+  private blocks: Record<string, number> = { arbitrum: 393_000_000, base: 36_500_000, bsc: 55_400_000, solana: 300_000_000 };
   private timer?: ReturnType<typeof setInterval>;
 
   constructor() {
@@ -87,7 +87,9 @@ export class SimDataSource extends BaseSource {
       if (m === 'WBTC/USDC') return v.chain === 'arbitrum';
       if (m === 'cbBTC/USDC') return v.chain === 'base';
       if (m === 'BTCB/USDC' || m === 'BNB/USDC') return v.chain === 'bsc';
-      return true; // ETH/USDC everywhere
+      if (m === 'SOL/USDC') return v.chain === 'solana';
+      if (m === 'ETH/USDC') return v.chain !== 'solana';
+      return true;
     });
   }
 

@@ -1,4 +1,5 @@
 import type { PublicClient } from 'viem';
+import type { Connection } from '@solana/web3.js';
 import type { ChainId, NoteCode, QuoteRow, VenueMeta } from '@shared';
 import type { UsdPricer } from '../pricer.js';
 import type { Config } from '../config.js';
@@ -18,14 +19,24 @@ import type { Config } from '../config.js';
  *  importing globals, so an adapter is a pure function of its context. The
  *  client is the adapter's OWN chain's client (adapters declare `chain`). */
 export interface AdapterContext {
-  /** viem public client for THIS adapter's chain (contract reads / multicall). */
-  client: PublicClient;
+  /** viem public client for THIS adapter's chain (contract reads / multicall).
+   *  Absent for non-EVM chains — Solana adapters use `solana` instead. */
+  client?: PublicClient;
+  /** @solana/web3.js Connection — present only for chain 'solana' adapters. */
+  solana?: Connection;
   /** token→USD pricing (stables = $1, base assets off their CEX reference). */
   pricer: UsdPricer;
   config: Config;
   /** raise a developer-facing note (`state.notes` + stdout). The core stamps
    *  the timestamp and venue id, and drops repeats it already holds. */
   note: (code: NoteCode, msg: string) => void;
+}
+
+/** the EVM client from a ctx, asserted — for adapters on EVM chains, where the
+ *  core always routes one in (a missing client is a wiring bug, fail loud). */
+export function evmClient(ctx: AdapterContext): PublicClient {
+  if (!ctx.client) throw new Error('EVM adapter run without an EVM client (core wiring bug)');
+  return ctx.client;
 }
 
 export interface VenueAdapter {

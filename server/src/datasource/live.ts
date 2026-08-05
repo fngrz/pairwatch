@@ -5,6 +5,7 @@ import {
 } from '@shared';
 import { config } from '../config.js';
 import { allChains, type ChainContext } from '../chain/rpc.js';
+import { createSolanaContext, type SolanaContext } from '../chain/solana.js';
 import { UsdPricer } from '../pricer.js';
 import { NoteBuffer } from '../notes.js';
 import { annotateCex } from '../util.js';
@@ -92,8 +93,11 @@ export class LiveDataSource extends BaseSource {
   readonly mode: DataSourceMode = 'live';
 
   private pricer = new UsdPricer((key) => REFERENCES.assetUsd(key), (market) => REFERENCES.midForPair(market));
-  /** chains that passed the boot probe — the only ones polled. */
+  /** EVM chains that passed the boot probe — the only ones polled. */
   private liveChains: ChainContext[] = [];
+  /** the Solana context, present when its probe passed (built only if a
+   *  registered adapter reads 'solana'). */
+  private solanaCtx?: SolanaContext;
   private blockByChain = new Map<ChainId, number>();
   /** shared infra handed to every adapter, built once PER ADAPTER so notes
    *  carry the right venue id and reads hit the adapter's own chain. */
@@ -102,14 +106,29 @@ export class LiveDataSource extends BaseSource {
     let ctx = this.ctxCache.get(a);
     if (!ctx) {
       const venue = a.venues()[0]?.id;
-      const chain = this.liveChains.find((c) => c.id === a.chain);
-      if (!chain) throw new Error(`no live chain context for '${a.chain}'`);
-      ctx = {
-        client: chain.client,
+      const base = {
         pricer: this.pricer,
         config,
-        note: (code, msg) => this.noteOnce(code, msg, venue),
+        note: (code: Parameters<NoteBuffer['note']>[0], msg: string) => this.noteOnce(code, msg, venue),
       };
+      if (a.chain === 'solana') {
+        const sol = this.solanaCtx;
+        if (!sol) throw new Error(`no live chain context for 'solana'`);
+        // delegate per-property so a primary→backup failover after ctx creation
+        // is picked up by adapters transparently.
+        const conn = new Proxy({}, {
+          get: (_t, p) => {
+            const c = sol.conn() as any;
+            const v = c[p];
+            return typeof v === 'function' ? v.bind(c) : v;
+          },
+        }) as import('@solana/web3.js').Connection;
+        ctx = { ...base, solana: conn };
+      } else {
+        const chain = this.liveChains.find((c) => c.id === a.chain);
+        if (!chain) throw new Error(`no live chain context for '${a.chain}'`);
+        ctx = { ...base, client: chain.client };
+      }
       this.ctxCache.set(a, ctx);
     }
     return ctx;
@@ -141,7 +160,19 @@ export class LiveDataSource extends BaseSource {
         this.noteOnce('chain.down', `${CHAINS[c.id].name} RPC sanity check failed (${probe.reason}) — its venues are offline this run`);
       }
     }
-    if (!this.liveChains.length) throw new Error('no chain RPC passed the boot sanity check. Set DATA_SOURCE=sim to run offline.');
+    // Solana rides its own (non-viem) context — built only when a registered
+    // adapter actually reads it.
+    if (ADAPTERS.some((a) => a.chain === 'solana')) {
+      const sol = createSolanaContext();
+      const probe = await sol.probe();
+      if (probe.ok) {
+        this.solanaCtx = sol;
+        this.blockByChain.set('solana', probe.block);
+      } else {
+        this.noteOnce('chain.down', `Solana RPC sanity check failed (${probe.reason}) — its venues are offline this run`);
+      }
+    }
+    if (!this.liveChains.length && !this.solanaCtx) throw new Error('no chain RPC passed the boot sanity check. Set DATA_SOURCE=sim to run offline.');
 
     await REFERENCES.start();
     for (const a of this.pollableAdapters()) {
@@ -163,7 +194,8 @@ export class LiveDataSource extends BaseSource {
 
   /** adapters whose chain passed the boot probe. */
   private pollableAdapters(): VenueAdapter[] {
-    const live = new Set(this.liveChains.map((c) => c.id));
+    const live = new Set<ChainId>(this.liveChains.map((c) => c.id));
+    if (this.solanaCtx) live.add('solana');
     return ADAPTERS.filter((a) => live.has(a.chain));
   }
 
@@ -184,6 +216,13 @@ export class LiveDataSource extends BaseSource {
       block: this.blockByChain.get(c.id) ?? 0,
       rpc: this.liveChains.includes(c) ? c.rpcStatus() : { active: 'none', degraded: false, down: true },
     }));
+    if (ADAPTERS.some((a) => a.chain === 'solana')) {
+      chains.push({
+        id: 'solana', name: CHAINS.solana.name,
+        block: this.blockByChain.get('solana') ?? 0,
+        rpc: this.solanaCtx ? this.solanaCtx.rpcStatus() : { active: 'none', degraded: false, down: true },
+      });
+    }
     return {
       chains,
       takerBps: config.binanceTakerBps,
@@ -236,10 +275,16 @@ export class LiveDataSource extends BaseSource {
     // per-chain head + every adapter's quote, all concurrently. A thrown quote
     // is a degradation like any other — swallowed with a note, never fatal.
     const [heads, venueRowsNested] = await Promise.all([
-      Promise.all(this.liveChains.map(async (c) => {
-        try { return { id: c.id, block: Number(await c.client.getBlockNumber()) }; }
-        catch { return { id: c.id, block: this.blockByChain.get(c.id) ?? 0 }; }
-      })),
+      Promise.all([
+        ...this.liveChains.map(async (c) => {
+          try { return { id: c.id, block: Number(await c.client.getBlockNumber()) }; }
+          catch { return { id: c.id, block: this.blockByChain.get(c.id) ?? 0 }; }
+        }),
+        ...(this.solanaCtx ? [(async () => {
+          try { return { id: 'solana' as ChainId, block: await this.solanaCtx!.getSlot() }; }
+          catch { return { id: 'solana' as ChainId, block: this.blockByChain.get('solana') ?? 0 }; }
+        })()] : []),
+      ]),
       Promise.all(adapters.map(async (a) => {
         const rows = await a.quote(this.ctxFor(a), config.sizesUsd).catch((e) => {
           const why = (e instanceof Error && e.message) || String(e ?? '') || 'no reason given';
@@ -256,7 +301,8 @@ export class LiveDataSource extends BaseSource {
     // Skipped during boot warmup (references start cold) and while a chain's
     // RPC is degraded (everything on it is empty and the rpc.* note says why).
     if (now - this.bootMs > 60_000) {
-      const degraded = new Set(this.liveChains.filter((c) => c.rpcStatus().degraded || c.rpcStatus().down).map((c) => c.id));
+      const degraded = new Set<ChainId>(this.liveChains.filter((c) => c.rpcStatus().degraded || c.rpcStatus().down).map((c) => c.id));
+      if (this.solanaCtx?.rpcStatus().degraded) degraded.add('solana');
       const counts = new Map<string, number>();
       for (const r of venueRows) counts.set(r.venueId, (counts.get(r.venueId) ?? 0) + 1);
       const quoting = adapters.filter((a) => !degraded.has(a.chain)).map((a) => a.venues()[0]).filter(Boolean);
