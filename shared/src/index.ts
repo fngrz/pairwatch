@@ -22,12 +22,15 @@ export interface ChainSpec {
   /** default public RPC — rate-limited but keyless; override per chain via
    *  RPC_HTTP_URL_<CHAIN> (e.g. RPC_HTTP_URL_ARBITRUM). */
   publicRpc: string;
+  /** default failover endpoint behind the primary (a DIFFERENT operator, so a
+   *  provider outage/rate-limit degrades instead of freezing the chain). */
+  backupRpc: string;
 }
 
 export const CHAINS: Record<ChainId, ChainSpec> = {
-  arbitrum: { id: 'arbitrum', name: 'Arbitrum', evmId: 42161, nativeSymbol: 'ETH', publicRpc: 'https://arb1.arbitrum.io/rpc' },
-  base: { id: 'base', name: 'Base', evmId: 8453, nativeSymbol: 'ETH', publicRpc: 'https://mainnet.base.org' },
-  bsc: { id: 'bsc', name: 'BNB Chain', evmId: 56, nativeSymbol: 'BNB', publicRpc: 'https://bsc-dataseed.bnbchain.org' },
+  arbitrum: { id: 'arbitrum', name: 'Arbitrum', evmId: 42161, nativeSymbol: 'ETH', publicRpc: 'https://arb1.arbitrum.io/rpc', backupRpc: 'https://arbitrum-one-rpc.publicnode.com' },
+  base: { id: 'base', name: 'Base', evmId: 8453, nativeSymbol: 'ETH', publicRpc: 'https://mainnet.base.org', backupRpc: 'https://base-rpc.publicnode.com' },
+  bsc: { id: 'bsc', name: 'BNB Chain', evmId: 56, nativeSymbol: 'BNB', publicRpc: 'https://bsc-dataseed.bnbchain.org', backupRpc: 'https://bsc-rpc.publicnode.com' },
 };
 
 export const CHAIN_IDS = Object.keys(CHAINS) as ChainId[];
@@ -132,7 +135,7 @@ export const TOKENS: Record<string, TokenInfo> = {
   WBNB: {
     symbol: 'WBNB', stable: false,
     deployments: {
-      bsc: { address: '0xbb4CdB9CBd36B01bD1cBaEF60aF814a3f6F0Ee75', decimals: 18 },
+      bsc: { address: '0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c', decimals: 18 },
     },
   },
 };

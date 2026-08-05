@@ -21,7 +21,7 @@ export interface ChainRpcConfig {
 function chainRpc(id: ChainId): ChainRpcConfig {
   const key = id.toUpperCase();
   const http = env[`RPC_HTTP_URL_${key}`] || CHAINS[id].publicRpc;
-  const backups = (env[`RPC_BACKUP_URLS_${key}`] ?? CHAINS[id].publicRpc)
+  const backups = (env[`RPC_BACKUP_URLS_${key}`] ?? `${CHAINS[id].backupRpc},${CHAINS[id].publicRpc}`)
     .split(',').map((s) => s.trim()).filter(Boolean);
   return { http, backups };
 }

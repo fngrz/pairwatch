@@ -1,6 +1,9 @@
 import type { VenueMeta } from '@shared';
 import type { VenueAdapter, ReferenceRegistry } from './adapter.js';
 import { createUniswapV3Adapter } from './uniswap-v3.js';
+import { createCamelotV3Adapter } from './camelot-v3.js';
+import { createAerodromeAdapter } from './aerodrome.js';
+import { createPancakeV3Adapter } from './pancake-v3.js';
 import { createReferenceRegistry } from './reference.js';
 
 /**
@@ -15,6 +18,9 @@ const ALL_ADAPTERS: VenueAdapter[] = [
   createUniswapV3Adapter('arbitrum'),
   createUniswapV3Adapter('base'),
   createUniswapV3Adapter('bsc'),
+  createCamelotV3Adapter(),
+  createAerodromeAdapter(),
+  createPancakeV3Adapter(),
 ];
 
 /** VENUES=id[,id] runs a SUBSET of the registry — the adapter-development loop:

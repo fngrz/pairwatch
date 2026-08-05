@@ -1,18 +1,28 @@
-# propAMM · Monad — execution monitor
+# pairwatch — cross-chain execution monitor
 
-**Live at [mpamm.wtf](https://mpamm.wtf).**
-
-A real-time dashboard for **propAMMs on Monad mainnet** — venues where a market maker (or the oracle it anchors to) sets the price. Every venue is a **composable adapter**: one file + one registry line lists a protocol, and volume, fills, markouts, quote-update gas and the UI all follow. Every pair is benchmarked against its **own CEX reference**, routed per base asset and **converted into the pair's own terms** (live stable cross + wrapped/native basis, never a $1 peg). Four views: live execution quality (with an optional standard-DEX baseline band), filled volume + quote-update gas burn, swap markouts, and a markout leaderboard.
-
-![mpamm.wtf — realtime execution comparison](docs/assets/dashboard.png)
+A real-time tracker of key trading pairs across chains and venues: live
+bid/ask/spread comparison for the same product on **Arbitrum, Base and BNB
+Chain**, benchmarked against a **Binance (VIP9 taker)** reference expressed in
+each pair's own terms. Fork of [mpamm.wtf](https://github.com/haythemsellami/mpamm.wtf)
+(the Monad propAMM execution monitor), re-cored for multi-chain.
 
 ```
-┌──────────────┐   Multicall3 eth_call (quotes)   ┌──────────────┐   REST + WS    ┌─────────────┐
-│ Monad RPC    │──  getLogs tail (fills) ────────▶│   server/    │───────────────▶│    web/     │
-│ CEX WS feeds │──  reference books + crosses ───▶│ DataSource   │  /api  /stream │ React tabs  │
-│ (per asset)  │──  wrapped/native basis ────────▶│              │                │             │
-└──────────────┘                                  └──────────────┘                └─────────────┘
+┌──────── per-chain RPCs (Arbitrum · Base · BSC) ────────┐   Binance WS
+│  Multicall3 eth_call quotes (venue quoter contracts)   │   depth + crosses
+└──────────────────────────┬─────────────────────────────┘        │
+                    ┌──────▼──────────────────────────────────────▼──┐
+                    │  server/ — per-chain quote poller, reference    │
+                    │  registry (pair-terms conversion), REST + WS    │
+                    └──────┬─────────────────────────────────────────┘
+                    ┌──────▼──────┐
+                    │    web/     │  Execution comparison: chain filter,
+                    └─────────────┘  quote bands, depth ladder, rolling stats
 ```
+
+Tracked pairs: ETH/USDC (all chains), WBTC/USDC (Arbitrum), cbBTC/USDC (Base),
+BTCB/USDC (BSC), BNB/USDC (BSC). Different wrappers of one asset are distinct
+markets so each gets its own honest reference basis (WBTCBTC live basis for
+WBTC; parity with a caveat for cbBTC/BTCB).
 
 ## Quick start
 
@@ -21,37 +31,34 @@ npm install
 npm run dev          # backend (live) on :8787 + Vite on :5173 → open http://localhost:5173
 ```
 
-By default the backend runs **live** — real Monad RPC (Multicall3 quotes + `getLogs` fills) + the CEX reference feeds. It fails fast if the chain is unreachable rather than serving fabricated data. To run fully offline against the deterministic **simulator** (no external dependencies):
+The backend runs **live** by default against the keyless public RPCs — fine for
+dev, rate-limited for production (set `RPC_HTTP_URL_<CHAIN>` in `.env`, see
+`.env.example`). To run fully offline against the deterministic simulator:
 
 ```bash
 DATA_SOURCE=sim npm run dev
 ```
 
-`npm run typecheck` typechecks all workspaces · `npm -w server run test` runs the tests · `npm run build` builds the frontend.
+`npm run typecheck` typechecks all workspaces · `npm -w server run test` runs
+the tests · `npm run build` builds the frontend.
 
-## Add your venue
+## Add a venue
 
-The whole system is venue-agnostic: **one adapter file + one registry line** lists a new protocol — volume, fills, markouts, leaderboard, gas burn and the UI all follow, with lifetime on-chain history backfilled automatically. Start with **[docs/adapters.md](docs/adapters.md)**.
+Every venue is a composable adapter: one file + one registry line
+(`server/src/venues/`). An adapter declares its chain, discovers its pools for
+the registered pairs, and answers `quote(sizesUsd)` with executable bid/ask
+rows in bps vs the pair's CEX reference mid. See
+`server/src/venues/uniswap-v3.ts` for the reference implementation and
+[docs/adapters.md](docs/adapters.md) for the (upstream, partially stale)
+walkthrough.
 
-```bash
-# develop your adapter in isolation against the real chain
-VENUES=myvenue BACKFILL=off MARKOUT_BACKFILL=off GAS_METRIC=off npm run dev
-```
+## Scope
 
-## Docs
-
-| | |
-|---|---|
-| [docs/adapters.md](docs/adapters.md) | Writing a venue adapter — interface, correctness rules, local dev, verification, PR checklist |
-| [docs/architecture.md](docs/architecture.md) | How it works — propAMM scope, quote/fill paths, persist-forward indexer, pair-terms CEX references, data model, API |
-| [docs/spec.md](docs/spec.md) | The venue-agnostic design spec — invariants, contracts, key decisions |
-| [docs/deploy.md](docs/deploy.md) | Hosting — single container, Render blueprint, configuration knobs |
-
-The pixel-level design source lives under [`design/`](design/).
+Execution-only for now: live quotes and depth comparison. The upstream fills
+tape / volume / markouts / leaderboard machinery was removed in this fork's
+history and can be reintroduced per-chain later.
 
 ## License
 
-[AGPL-3.0-only](LICENSE). Fork it, modify it, build on it — but if you run a
-modified version as a network service, the AGPL requires you to offer your
-users the complete corresponding source. Improvements stay public, the same
-way this project is.
+[AGPL-3.0-only](LICENSE), inherited from upstream. If you run a modified
+version as a network service, offer your users the corresponding source.
