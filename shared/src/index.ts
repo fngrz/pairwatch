@@ -10,7 +10,7 @@
 // Chains
 // ──────────────────────────────────────────────────────────────────────────
 
-export type ChainId = 'arbitrum' | 'base' | 'bsc' | 'solana';
+export type ChainId = 'arbitrum' | 'base' | 'bsc' | 'solana' | 'robinhood';
 
 export interface ChainSpec {
   id: ChainId;
@@ -35,6 +35,7 @@ export const CHAINS: Record<ChainId, ChainSpec> = {
   base: { id: 'base', name: 'Base', vm: 'evm', evmId: 8453, nativeSymbol: 'ETH', publicRpc: 'https://mainnet.base.org', backupRpc: 'https://base-rpc.publicnode.com' },
   bsc: { id: 'bsc', name: 'BNB Chain', vm: 'evm', evmId: 56, nativeSymbol: 'BNB', publicRpc: 'https://bsc-dataseed.bnbchain.org', backupRpc: 'https://bsc-rpc.publicnode.com' },
   solana: { id: 'solana', name: 'Solana', vm: 'svm', nativeSymbol: 'SOL', publicRpc: 'https://api.mainnet-beta.solana.com', backupRpc: 'https://solana-rpc.publicnode.com' },
+  robinhood: { id: 'robinhood', name: 'Robinhood', vm: 'evm', evmId: 4663, nativeSymbol: 'ETH', publicRpc: 'https://rpc.mainnet.chain.robinhood.com', backupRpc: 'https://rpc.nodeflare.app/robinhood/public' },
 };
 
 export const CHAIN_IDS = Object.keys(CHAINS) as ChainId[];
@@ -112,6 +113,15 @@ export const TOKENS: Record<string, TokenInfo> = {
       solana: { address: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v', decimals: 6 }, // Circle-native
     },
   },
+  USDG: {
+    // Paxos Global Dollar — Robinhood Chain's canonical USD stable (bridged
+    // USDC arrives as USDG). No USDGUSDT CEX market; USDCUSDT is the closest
+    // honest cross (both fully-reserved, 1:1-redeemable USD stables).
+    symbol: 'USDG', stable: true, usdtCross: 'USDCUSDT',
+    deployments: {
+      robinhood: { address: '0x5fc5360D0400a0Fd4f2af552ADD042D716F1d168', decimals: 6 },
+    },
+  },
   WSOL: {
     symbol: 'wSOL', stable: false,
     deployments: {
@@ -124,6 +134,7 @@ export const TOKENS: Record<string, TokenInfo> = {
       arbitrum: { address: '0x82aF49447D8a07e3bd95BD0d56f35241523fBab1', decimals: 18 },
       base: { address: '0x4200000000000000000000000000000000000006', decimals: 18 },
       bsc: { address: '0x2170Ed0880ac9A755fd29B2688956BD959F933F8', decimals: 18 },     // Binance-Peg ETH
+      robinhood: { address: '0x0Bd7D308f8E1639FAb988df18A8011f41EAcAD73', decimals: 18 },
     },
   },
   WBTC: {
@@ -202,6 +213,7 @@ export interface Pair {
 
 export const PAIRS: Pair[] = [
   { symbol: 'ETH/USDC', base: 'ETH', quote: 'USDC' },
+  { symbol: 'ETH/USDG', base: 'ETH', quote: 'USDG' },
   { symbol: 'WBTC/USDC', base: 'BTC', quote: 'USDC' },
   { symbol: 'cbBTC/USDC', base: 'BTC', quote: 'USDC', wrapBasisOverride: '' },
   { symbol: 'BTCB/USDC', base: 'BTC', quote: 'USDC', wrapBasisOverride: '' },
@@ -214,7 +226,7 @@ export const MARKETS: readonly string[] = PAIRS.map((p) => p.symbol);
 export type Market = string;
 
 /** pair-symbol display leg → TOKENS key ('ETH' → WETH, 'cbBTC' → CBBTC, …). */
-export const DISPLAY_TOKEN: Record<string, string> = { ETH: 'WETH', WBTC: 'WBTC', cbBTC: 'CBBTC', BTCB: 'BTCB', BNB: 'WBNB', SOL: 'WSOL' };
+export const DISPLAY_TOKEN: Record<string, string> = { ETH: 'WETH', WBTC: 'WBTC', cbBTC: 'CBBTC', BTCB: 'BTCB', BNB: 'WBNB', SOL: 'WSOL', USDG: 'USDG' };
 export function tokenKeyForDisplay(displaySym: string): string {
   return DISPLAY_TOKEN[displaySym] ?? displaySym;
 }

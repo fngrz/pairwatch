@@ -1,24 +1,34 @@
 import { getAddress, parseAbi } from 'viem';
-import type { QuoteRow, VenueMeta } from '@shared';
+import type { ChainId, QuoteRow, VenueMeta } from '@shared';
 import { PAIRS, TOKENS, tokenKeyForDisplay } from '@shared';
 import { evmClient, type VenueAdapter, type AdapterContext } from './adapter.js';
 import { createQuoteOutageReporter } from './quote-health.js';
 
 /**
- * PancakeSwap v3 adapter (BSC) — a Uniswap v3 fork, same shape as the
- * uniswap-v3 adapter:
+ * PancakeSwap v3 adapter, parameterized by chain — a Uniswap v3 fork, same
+ * shape as the uniswap-v3 adapter:
  *
  *  - discovery probes the Pancake fee tiers per registered pair via
  *    factory.getPool + pool.liquidity(), then picks the tier by probed
- *    execution quality ($10k round trip). Re-discovery re-picks (merge-safe).
+ *    execution quality ($10k round trip). Only pairs whose BOTH legs have a
+ *    token deployment on this chain are candidates. Re-discovery re-picks
+ *    (merge-safe).
  *  - quotes come from QuoterV2.quoteExactInputSingle (identical struct-param
  *    ABI). Output is fee-inclusive; `feeBps` carries the pool's tier.
  *  - a pair with no pool (or one quoting outside the sanity band) emits no row.
  */
 
-const CHAIN = 'bsc' as const;
-const FACTORY = '0x0BFbCF9fa4f9C56B0F40a671Ad40E0805A091865' as const;
-const QUOTER_V2 = '0xB048Bbc1Ee6b733FFfCFb9e9CeF7375518e25997' as const;
+interface PancakeV3Deployment {
+  factory: `0x${string}`;
+  quoterV2: `0x${string}`;
+}
+
+/** PancakeSwap v3 deployments (docs.pancakeswap.finance → contracts). Pancake
+ *  deploys via deterministic CREATE2, so the addresses match across chains. */
+const DEPLOYMENTS: Partial<Record<ChainId, PancakeV3Deployment>> = {
+  bsc: { factory: '0x0BFbCF9fa4f9C56B0F40a671Ad40E0805A091865', quoterV2: '0xB048Bbc1Ee6b733FFfCFb9e9CeF7375518e25997' },
+  arbitrum: { factory: '0x0BFbCF9fa4f9C56B0F40a671Ad40E0805A091865', quoterV2: '0xB048Bbc1Ee6b733FFfCFb9e9CeF7375518e25997' },
+};
 
 /** Pancake v3 fee tiers (pips) — 2500 where Uniswap has 3000. */
 const TIERS = [100, 500, 2500, 10000] as const;
@@ -38,6 +48,19 @@ const quoterAbi = parseAbi([
   'function quoteExactInputSingle(QuoteExactInputSingleParams params) returns (uint256 amountOut, uint160 sqrtPriceX96After, uint32 initializedTicksCrossed, uint256 gasEstimate)',
 ]);
 
+/** venue color per chain — teal/cyan family (distinct from uni pinks/ambers),
+ *  shifted per chain so co-plotted lines stay tellable-apart. */
+const COLORS: Partial<Record<ChainId, { light: string; dark: string }>> = {
+  bsc: { light: '#0E7490', dark: '#4CC9E8' },
+  arbitrum: { light: '#0369A1', dark: '#7DD3FC' }, // azure-shifted vs the BSC teal
+};
+
+/** v3 deploy day per chain (display anchor only in execution-only scope). */
+const SINCE: Partial<Record<ChainId, string>> = {
+  bsc: '2023-04-03',
+  arbitrum: '2023-08-08',
+};
+
 interface PancakeMarket {
   market: string;
   fee: number;           // tier in pips
@@ -46,31 +69,33 @@ interface PancakeMarket {
   quote: { addr: `0x${string}`; dec: number; tok: string };
 }
 
-/** token leg for a pair-symbol side on BSC (undefined = not deployed there). */
-function legFor(displaySym: string): { addr: `0x${string}`; dec: number; tok: string } | undefined {
+/** token leg for a pair-symbol side on a chain (undefined = not deployed there). */
+function legFor(displaySym: string, chain: ChainId): { addr: `0x${string}`; dec: number; tok: string } | undefined {
   const key = tokenKeyForDisplay(displaySym);
-  const dep = TOKENS[key]?.deployments[CHAIN];
+  const dep = TOKENS[key]?.deployments[chain];
   if (!dep) return undefined;
   // re-derive the checksum: a registry address with drifted casing would
   // otherwise fail viem's encode inside allowFailure and vanish silently.
   return { addr: getAddress(dep.address.toLowerCase()), dec: dep.decimals, tok: key };
 }
 
-export function createPancakeV3Adapter(): VenueAdapter {
+export function createPancakeV3Adapter(chain: ChainId): VenueAdapter {
+  const dep = DEPLOYMENTS[chain];
+  if (!dep) throw new Error(`pancake-v3: no deployment configured for chain '${chain}'`);
   const meta: VenueMeta = {
-    id: 'pancake-v3-bsc',
+    id: `pancake-v3-${chain}`,
     name: 'PancakeSwap v3',
-    color: { light: '#0E7490', dark: '#4CC9E8' }, // teal family — distinct from uni pinks/ambers
+    color: COLORS[chain]!,
     kind: 'amm',
     role: 'venue',
-    chain: CHAIN,
-    sinceUtc: '2023-04-03',
+    chain,
+    sinceUtc: SINCE[chain],
   };
-  const reportOutage = createQuoteOutageReporter(`${meta.name} (${CHAIN})`);
+  const reportOutage = createQuoteOutageReporter(`${meta.name} (${chain})`);
   let markets: PancakeMarket[] = [];
 
   return {
-    chain: CHAIN,
+    chain,
     venues: () => [meta],
 
     async discover(ctx: AdapterContext) {
@@ -79,14 +104,14 @@ export function createPancakeV3Adapter(): VenueAdapter {
       const cands: Cand[] = [];
       for (const pair of PAIRS) {
         const [bSym, qSym] = pair.symbol.split('/');
-        const base = legFor(bSym), quote = legFor(qSym);
-        if (!base || !quote) continue; // pair not deployed on BSC
+        const base = legFor(bSym, chain), quote = legFor(qSym, chain);
+        if (!base || !quote) continue; // pair not deployed on this chain
         for (const fee of TIERS) cands.push({ market: pair.symbol, fee, base, quote });
       }
       if (!cands.length) { markets = []; return; }
       const poolRes = await client.multicall({
         contracts: cands.map((c) => ({
-          address: FACTORY, abi: factoryAbi, functionName: 'getPool' as const,
+          address: dep.factory, abi: factoryAbi, functionName: 'getPool' as const,
           args: [c.base.addr, c.quote.addr, c.fee] as const,
         })),
         allowFailure: true,
@@ -97,7 +122,7 @@ export function createPancakeV3Adapter(): VenueAdapter {
         const pool = r.result as `0x${string}`;
         if (pool && pool !== '0x0000000000000000000000000000000000000000') existing.push({ cand: cands[i], pool });
       });
-      if (!existing.length) { markets = []; ctx.note('venue.discovery', `PancakeSwap v3 (${CHAIN}): no pools for any registered pair`); return; }
+      if (!existing.length) { markets = []; ctx.note('venue.discovery', `PancakeSwap v3 (${chain}): no pools for any registered pair`); return; }
       const liqRes = await client.multicall({
         contracts: existing.map((e) => ({ address: e.pool, abi: poolAbi, functionName: 'liquidity' as const })),
         allowFailure: true,
@@ -111,8 +136,8 @@ export function createPancakeV3Adapter(): VenueAdapter {
         const baseIn = ctx.pricer.tokenForUsd(e.cand.base.tok, PROBE_USD);
         if (quoteIn <= 0 || baseIn <= 0) return [];
         return [
-          { address: QUOTER_V2, abi: quoterAbi, functionName: 'quoteExactInputSingle' as const, args: [{ tokenIn: e.cand.quote.addr, tokenOut: e.cand.base.addr, amountIn: BigInt(Math.round(quoteIn * 10 ** e.cand.quote.dec)), fee: e.cand.fee, sqrtPriceLimitX96: 0n }] as const, _e: e, _side: 'buy' as const, _in: quoteIn },
-          { address: QUOTER_V2, abi: quoterAbi, functionName: 'quoteExactInputSingle' as const, args: [{ tokenIn: e.cand.base.addr, tokenOut: e.cand.quote.addr, amountIn: BigInt(Math.round(baseIn * 10 ** e.cand.base.dec)), fee: e.cand.fee, sqrtPriceLimitX96: 0n }] as const, _e: e, _side: 'sell' as const, _in: baseIn },
+          { address: dep.quoterV2, abi: quoterAbi, functionName: 'quoteExactInputSingle' as const, args: [{ tokenIn: e.cand.quote.addr, tokenOut: e.cand.base.addr, amountIn: BigInt(Math.round(quoteIn * 10 ** e.cand.quote.dec)), fee: e.cand.fee, sqrtPriceLimitX96: 0n }] as const, _e: e, _side: 'buy' as const, _in: quoteIn },
+          { address: dep.quoterV2, abi: quoterAbi, functionName: 'quoteExactInputSingle' as const, args: [{ tokenIn: e.cand.base.addr, tokenOut: e.cand.quote.addr, amountIn: BigInt(Math.round(baseIn * 10 ** e.cand.base.dec)), fee: e.cand.fee, sqrtPriceLimitX96: 0n }] as const, _e: e, _side: 'sell' as const, _in: baseIn },
         ];
       });
       const probeRes = probeCalls.length
@@ -149,7 +174,7 @@ export function createPancakeV3Adapter(): VenueAdapter {
       // merge-safe: only replace when discovery succeeded end-to-end (it did if
       // we got here); a transient multicall failure throws before this line.
       markets = next;
-      ctx.note('venue.discovery', `PancakeSwap v3 (${CHAIN}): ${markets.length} pool(s) (best tier per pair)`);
+      ctx.note('venue.discovery', `PancakeSwap v3 (${chain}): ${markets.length} pool(s) (best tier per pair)`);
     },
 
     async quote(ctx: AdapterContext, sizesUsd: readonly number[]): Promise<QuoteRow[]> {
@@ -166,9 +191,9 @@ export function createPancakeV3Adapter(): VenueAdapter {
           const baseIn = ctx.pricer.tokenForUsd(m.base.tok, size);
           if (quoteIn <= 0 || baseIn <= 0) continue;
           legs.push({ m, size, side: 'buy', inHuman: quoteIn });
-          calls.push({ address: QUOTER_V2, abi: quoterAbi, functionName: 'quoteExactInputSingle', args: [{ tokenIn: m.quote.addr, tokenOut: m.base.addr, amountIn: BigInt(Math.round(quoteIn * 10 ** m.quote.dec)), fee: m.fee, sqrtPriceLimitX96: 0n }] });
+          calls.push({ address: dep.quoterV2, abi: quoterAbi, functionName: 'quoteExactInputSingle', args: [{ tokenIn: m.quote.addr, tokenOut: m.base.addr, amountIn: BigInt(Math.round(quoteIn * 10 ** m.quote.dec)), fee: m.fee, sqrtPriceLimitX96: 0n }] });
           legs.push({ m, size, side: 'sell', inHuman: baseIn });
-          calls.push({ address: QUOTER_V2, abi: quoterAbi, functionName: 'quoteExactInputSingle', args: [{ tokenIn: m.base.addr, tokenOut: m.quote.addr, amountIn: BigInt(Math.round(baseIn * 10 ** m.base.dec)), fee: m.fee, sqrtPriceLimitX96: 0n }] });
+          calls.push({ address: dep.quoterV2, abi: quoterAbi, functionName: 'quoteExactInputSingle', args: [{ tokenIn: m.base.addr, tokenOut: m.quote.addr, amountIn: BigInt(Math.round(baseIn * 10 ** m.base.dec)), fee: m.fee, sqrtPriceLimitX96: 0n }] });
         }
       }
       if (!calls.length) return [];

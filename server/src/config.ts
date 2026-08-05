@@ -16,11 +16,25 @@ export interface ChainRpcConfig {
   backups: string[];
 }
 
-/** Per-chain RPC endpoints: RPC_HTTP_URL_ARBITRUM / RPC_BACKUP_URLS_ARBITRUM
- *  (comma-separated), defaulting to the chain's keyless public endpoint. */
+/** Alchemy network slug per chain (https://<slug>.g.alchemy.com/v2/<key>). */
+const ALCHEMY_SLUG: Partial<Record<ChainId, string>> = {
+  arbitrum: 'arb-mainnet',
+  base: 'base-mainnet',
+  bsc: 'bnb-mainnet',
+  solana: 'solana-mainnet',
+  robinhood: 'robinhood-mainnet',
+};
+
+/** Per-chain RPC endpoints. Priority: RPC_HTTP_URL_<CHAIN> env override →
+ *  Alchemy (when ALCHEMY_API_KEY is set) → the chain's keyless public endpoint.
+ *  The public endpoints stay in the backup list so an Alchemy outage degrades
+ *  instead of taking the chain down. */
 function chainRpc(id: ChainId): ChainRpcConfig {
   const key = id.toUpperCase();
-  const http = env[`RPC_HTTP_URL_${key}`] || CHAINS[id].publicRpc;
+  const alchemyKey = env.ALCHEMY_API_KEY;
+  const slug = ALCHEMY_SLUG[id];
+  const alchemy = alchemyKey && slug ? `https://${slug}.g.alchemy.com/v2/${alchemyKey}` : undefined;
+  const http = env[`RPC_HTTP_URL_${key}`] || alchemy || CHAINS[id].publicRpc;
   const backups = (env[`RPC_BACKUP_URLS_${key}`] ?? `${CHAINS[id].backupRpc},${CHAINS[id].publicRpc}`)
     .split(',').map((s) => s.trim()).filter(Boolean);
   return { http, backups };
@@ -49,7 +63,7 @@ export const config = {
   /** Binance taker fee (bps) for the benchmark — default VIP9 (2.25 bps),
    *  Binance's top published spot tier (the advanced-trader benchmark). */
   binanceTakerBps: num('BINANCE_TAKER_BPS', 2.25),
-  quoteIntervalMs: num('QUOTE_INTERVAL_MS', 1000),
+  quoteIntervalMs: num('QUOTE_INTERVAL_MS', 5000),
 
   sizesUsd: [...SIZES_USD],
 

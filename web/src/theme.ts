@@ -45,6 +45,7 @@ export const CHAIN_COLORS: Record<string, { light: string; dark: string }> = {
   base: { light: '#7B1FA2', dark: '#CE93D8' },     // purple
   bsc: { light: '#B26A00', dark: '#FFB74D' },      // orange
   solana: { light: '#0F766E', dark: '#2DD4BF' },   // teal
+  robinhood: { light: '#16A34A', dark: '#4ADE80' },// green
 };
 export function chainColor(chain: string | undefined, theme: Theme): string {
   return (chain && CHAIN_COLORS[chain]?.[theme]) || VENUE_FALLBACK[theme];

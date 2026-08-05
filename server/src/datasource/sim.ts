@@ -31,7 +31,7 @@ export class SimDataSource extends BaseSource {
   private notes = new NoteBuffer();
 
   private px: Record<string, number> = { ...ASSET_PX };
-  private blocks: Record<string, number> = { arbitrum: 393_000_000, base: 36_500_000, bsc: 55_400_000, solana: 300_000_000 };
+  private blocks: Record<string, number> = { arbitrum: 393_000_000, base: 36_500_000, bsc: 55_400_000, solana: 300_000_000, robinhood: 30_000_000 };
   private timer?: ReturnType<typeof setInterval>;
 
   constructor() {
@@ -88,7 +88,8 @@ export class SimDataSource extends BaseSource {
       if (m === 'cbBTC/USDC') return v.chain === 'base';
       if (m === 'BTCB/USDC' || m === 'BNB/USDC') return v.chain === 'bsc';
       if (m === 'SOL/USDC') return v.chain === 'solana';
-      if (m === 'ETH/USDC') return v.chain !== 'solana';
+      if (m === 'ETH/USDG') return v.chain === 'robinhood';
+      if (m === 'ETH/USDC') return v.chain !== 'solana' && v.chain !== 'robinhood';
       return true;
     });
   }
@@ -147,7 +148,7 @@ export class SimDataSource extends BaseSource {
 
   private tick(): void {
     this.mutate();
-    for (const id of CHAIN_IDS) this.blocks[id] += id === 'arbitrum' ? 4 : id === 'base' ? 1 : 1;
+    for (const id of CHAIN_IDS) this.blocks[id] += id === 'robinhood' ? 10 : id === 'arbitrum' ? 4 : 1;
     this.emitMsg({ ch: 'state', data: this.getState() });
     this.emitMsg({ ch: 'quotes', data: this.getQuotes() });
   }

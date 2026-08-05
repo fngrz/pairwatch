@@ -24,11 +24,13 @@ interface UniV3Deployment {
   quoterV2: `0x${string}`;
 }
 
-/** Canonical Uniswap v3 deployments (developers.uniswap.org → deployments). */
+/** Canonical Uniswap v3 deployments (developers.uniswap.org → deployments).
+ *  Robinhood Chain uses NON-canonical addresses (fresh deploy, July 2026). */
 const DEPLOYMENTS: Partial<Record<ChainId, UniV3Deployment>> = {
   arbitrum: { factory: '0x1F98431c8aD98523631AE4a59f267346ea31F984', quoterV2: '0x61fFE014bA17989E743c5F6cB21bF9697530B21e' },
   base: { factory: '0x33128a8fC17869897dcE68Ed026d694621f6FDfD', quoterV2: '0x3d4e44Eb1374240CE5F1B871ab261CD16335B76a' },
   bsc: { factory: '0xdB1d10011AD0Ff90774D0C6Bb92e5C5c8b4461F7', quoterV2: '0x78D78E420Da98ad378D7799bE8f4AF69033EB077' },
+  robinhood: { factory: '0x1f7d7550b1b028f7571e69a784071f0205fd2efa', quoterV2: '0x33e885ed0ec9bf04ecfb19341582aadcb4c8a9e7' },
 };
 
 /** standard v3 fee tiers (pips). */
@@ -55,6 +57,7 @@ const COLORS: Partial<Record<ChainId, { light: string; dark: string }>> = {
   arbitrum: { light: '#C2185B', dark: '#FF54A8' },
   base: { light: '#7B1FA2', dark: '#CE93D8' },
   bsc: { light: '#B26A00', dark: '#FFB74D' },
+  robinhood: { light: '#AD1457', dark: '#F06292' },
 };
 
 /** v3 deploy day per chain (display anchor only in execution-only scope). */
@@ -62,6 +65,7 @@ const SINCE: Partial<Record<ChainId, string>> = {
   arbitrum: '2021-06-01',
   base: '2023-08-09',
   bsc: '2023-03-10',
+  robinhood: '2026-07-01',
 };
 
 interface UniMarket {

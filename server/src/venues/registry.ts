@@ -1,12 +1,24 @@
 import type { VenueMeta } from '@shared';
 import type { VenueAdapter, ReferenceRegistry } from './adapter.js';
 import { createUniswapV3Adapter } from './uniswap-v3.js';
+import { createUniswapV4Adapter } from './uniswap-v4.js';
+import { createCamelotV2Adapter } from './camelot-v2.js';
 import { createCamelotV3Adapter } from './camelot-v3.js';
 import { createAerodromeAdapter } from './aerodrome.js';
+import { createPancakeV2Adapter } from './pancake-v2.js';
 import { createPancakeV3Adapter } from './pancake-v3.js';
-import { createOrcaAdapter } from './orca.js';
-import { createRaydiumAdapter } from './raydium.js';
-import { createPhoenixAdapter } from './phoenix.js';
+import { createCurveAdapter } from './curve.js';
+import { createOrcaJupAdapter } from './orca-jup.js';
+import { createRaydiumJupAdapter } from './raydium-jup.js';
+import { createMeteoraAdapter } from './meteora.js';
+import { createHumidiFiAdapter } from './humidifi.js';
+import { createSolFiAdapter } from './solfi.js';
+import { createBisonFiAdapter } from './bisonfi.js';
+import { createTesseraAdapter } from './tessera.js';
+// disabled (kept for re-enablement): direct-SDK Solana adapters + Phoenix
+// import { createOrcaAdapter } from './orca.js';
+// import { createRaydiumAdapter } from './raydium.js';
+// import { createPhoenixAdapter } from './phoenix.js';
 import { createReferenceRegistry } from './reference.js';
 
 /**
@@ -16,17 +28,40 @@ import { createReferenceRegistry } from './reference.js';
  * one line to ALL_ADAPTERS below. Nothing else in the core changes — the
  * poller, API and frontend are all venue-agnostic and read everything (name,
  * color, chain, output) from the adapter. See docs/adapters.md.
+ *
+ * Solana venues quote through Jupiter (venues/jupiter.ts) — the old direct-SDK
+ * Orca/Raydium adapters and Phoenix stay on disk, commented out here.
  */
 const ALL_ADAPTERS: VenueAdapter[] = [
+  // Arbitrum One
   createUniswapV3Adapter('arbitrum'),
-  createUniswapV3Adapter('base'),
-  createUniswapV3Adapter('bsc'),
+  createUniswapV4Adapter('arbitrum'),
+  createCamelotV2Adapter(),
   createCamelotV3Adapter(),
+  createPancakeV2Adapter(),
+  createPancakeV3Adapter('arbitrum'),
+  createCurveAdapter(),
+  // Base
+  createUniswapV3Adapter('base'),
   createAerodromeAdapter(),
-  createPancakeV3Adapter(),
-  createOrcaAdapter(),
-  createRaydiumAdapter(),
-  createPhoenixAdapter(),
+  // Robinhood Chain
+  createUniswapV3Adapter('robinhood'),
+  createUniswapV4Adapter('robinhood'),
+  // Solana (all via Jupiter)
+  createOrcaJupAdapter(),
+  createRaydiumJupAdapter(),
+  createMeteoraAdapter(),
+  createHumidiFiAdapter(),
+  createSolFiAdapter(),
+  createBisonFiAdapter(),
+  createTesseraAdapter(),
+  // BSC — disabled
+  // createUniswapV3Adapter('bsc'),
+  // createPancakeV3Adapter('bsc'),
+  // Solana direct-SDK adapters — replaced by the Jupiter-quoted ones above
+  // createOrcaAdapter(),
+  // createRaydiumAdapter(),
+  // createPhoenixAdapter(),
 ];
 
 /** VENUES=id[,id] runs a SUBSET of the registry — the adapter-development loop:
