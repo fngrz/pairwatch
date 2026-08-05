@@ -1,4 +1,4 @@
-import type { MarketsResponse, StreamMessage, Fill, QuoteSnapshot, LeaderboardResponse, GasResponse } from '@shared';
+import type { MarketsResponse, StreamMessage, QuoteSnapshot } from '@shared';
 
 export async function fetchMarkets(): Promise<MarketsResponse> {
   const r = await fetch('/api/markets');
@@ -11,29 +11,6 @@ export async function fetchMarkets(): Promise<MarketsResponse> {
 export async function fetchQuoteHistory(market: string, size: number): Promise<QuoteSnapshot[]> {
   const r = await fetch(`/api/quotes/history?market=${encodeURIComponent(market)}&size=${size}`);
   if (!r.ok) throw new Error(`/api/quotes/history ${r.status}`);
-  return r.json();
-}
-
-/** Recent fills window (persisted) — feeds the live SWAP_TAPE. The leaderboard
- *  and outlier stats come pre-aggregated from /api/leaderboard instead (raw
- *  fills silently truncated the wide windows at any sane fetch cap). */
-export async function fetchFills(days = 1, limit = 5000): Promise<Fill[]> {
-  const r = await fetch(`/api/fills?days=${days}&limit=${limit}`);
-  if (!r.ok) throw new Error(`/api/fills ${r.status}`);
-  return r.json();
-}
-
-/** QUOTE_UPDATE_BURN: per-venue quote-update gas per UTC day (Volume tab). */
-export async function fetchGas(): Promise<GasResponse> {
-  const r = await fetch('/api/gas');
-  if (!r.ok) throw new Error(`/api/gas ${r.status}`);
-  return r.json();
-}
-
-/** Server-side aggregated leaderboard/markout stats over the FULL window. */
-export async function fetchLeaderboard(days: number): Promise<LeaderboardResponse> {
-  const r = await fetch(`/api/leaderboard?days=${days}`);
-  if (!r.ok) throw new Error(`/api/leaderboard ${r.status}`);
   return r.json();
 }
 

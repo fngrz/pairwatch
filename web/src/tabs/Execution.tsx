@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef } from 'react';
-import { SIZES_USD, TOKENS, pairOf, wrapBasisFor, type VenueMeta, type QuoteRow } from '@shared';
+import { SIZES_USD, TOKENS, CHAINS, pairOf, wrapBasisFor, type ChainId, type VenueMeta, type QuoteRow } from '@shared';
 import { useDashboard } from '../store';
 import { useViewport } from '../lib/viewport';
 import { C, hexA, pill, venueColor } from '../theme';
@@ -8,7 +8,7 @@ import { QuoteCanvas } from '../components/QuoteCanvas';
 import { sgn, sizeLabel, percentile, stdev } from '../lib/format';
 
 const AX = 22; // bps axis half-range for the depth ladder
-const DEFAULT_MARKETS = ['MON/USDC', 'BTC/USDC', 'ETH/USDC'];
+const DEFAULT_MARKETS = ['ETH/USDC', 'WBTC/USDC', 'cbBTC/USDC', 'BTCB/USDC', 'BNB/USDC'];
 
 export function ExecutionTab() {
   const d = useDashboard();
@@ -53,9 +53,19 @@ export function ExecutionTab() {
   // pool ever emit rows, so illiquid/poolless pairs never grow the chip) + the
   // pair's CEX reference. (Before the first quote tick, fall back to all
   // venues so the row isn't empty.)
-  const shown = pairVenues.length ? pairVenues : d.displayVenues;
-  const pairBaselines = d.baselines.filter((v) => seenVenuePairs.current.has(`${v.id}|${pair}`));
+  // chain filter: a venue on a toggled-off chain drops out of the chip row and
+  // every panel; chain-less venues (the CEX reference) always pass.
+  const chainOk = (v: VenueMeta) => !v.chain || d.chainToggles[v.chain] !== false;
+  const shown = (pairVenues.length ? pairVenues : d.displayVenues).filter(chainOk);
+  const pairBaselines = d.baselines.filter((v) => seenVenuePairs.current.has(`${v.id}|${pair}`)).filter(chainOk);
   const chips: VenueMeta[] = [...shown, ...pairBaselines, ...(ref ? [ref] : [])];
+  // chains carried by the registry — the filter chip row.
+  const chainChips = useMemo(() => {
+    const seen = new Set<ChainId>();
+    for (const v of d.displayVenues) if (v.chain) seen.add(v.chain);
+    for (const v of d.baselines) if (v.chain) seen.add(v.chain);
+    return [...seen];
+  }, [d.displayVenues, d.baselines]);
   // active = chips the user has enabled (all registry venues default on).
   const active = chips.filter((v) => d.venueToggles[v.id]);
   const refName = ref?.name ?? 'the CEX reference';
@@ -66,12 +76,14 @@ export function ExecutionTab() {
   const row = (v: VenueMeta, s: number): QuoteRow | undefined =>
     d.quotes?.rows.find((r) => r.venueId === v.id && r.market === pair && r.sizeUsd === s);
 
-  // baseline label = venue name + the ACTUAL pool tier used for this pair
-  // (the adapter reports the pool's fee in QuoteRow.feeBps: 5 → "0.05%").
+  // label = venue name + its chain (the same protocol appears once per chain —
+  // the chain IS the distinguishing dimension of this dashboard), plus the
+  // ACTUAL pool tier used for this pair when the adapter reports one.
   const displayName = (v: VenueMeta): string => {
-    if (v.role !== 'baseline') return v.name;
+    const chainSuffix = v.chain ? ` · ${CHAINS[v.chain].name}` : '';
     const r = d.quotes?.rows.find((x) => x.venueId === v.id && x.market === pair);
-    return r ? `${v.name} · ${(r.feeBps / 100).toLocaleString(undefined, { maximumFractionDigits: 2 })}%` : v.name;
+    const tierSuffix = v.kind === 'amm' && r && r.feeBps > 0 ? ` ${(r.feeBps / 100).toLocaleString(undefined, { maximumFractionDigits: 2 })}%` : '';
+    return `${v.name}${tierSuffix}${chainSuffix}`;
   };
 
   // legend — active venues at selected pair/size, sorted by spread
@@ -163,12 +175,8 @@ export function ExecutionTab() {
     const baseSym = p.symbol.split('/')[0];
     if (wrapSym) notes.push(`${pair} trades a wrapped asset — the ${refName} reference is adjusted by the ${wrapSym} mid (wrapped/native basis, a proxy for the bridged asset), so the CEX line is shown in wrapped terms for a like-for-like comparison.`);
     else if (p.wrapBasisOverride === '') notes.push(`${pair} trades ${baseSym}, a wrapped asset with NO CEX basis market — the ${refName} reference assumes parity with native ${p.base} (${baseSym} is 1:1 mint/redeemable, typically sub-bp; there is no live basis feed to price it).`);
-    if (p.quoteKind === 'asset') {
-      notes.push(`${pair} is crypto-quoted — the reference is a SYNTHETIC cross: the ${p.base} leg's CEX book converted by the live ${p.quote}/USDT mid (two real markets, possibly on different exchanges), so bps compare like-for-like in ${p.quote} terms.`);
-    } else {
-      const crossSym = TOKENS[p.quote]?.usdtCross;
-      if (crossSym) notes.push(`${pair} is quoted in ${p.quote} but the ${refName} book is USDT — the reference is converted by the live ${crossSym} mid (the ${p.quote}/USDT basis is real, ~±10bps), not a $1 peg.`);
-    }
+    const crossSym = TOKENS[p.quote]?.usdtCross;
+    if (crossSym) notes.push(`${pair} is quoted in ${p.quote} but the ${refName} book is USDT — the reference is converted by the live ${crossSym} mid (the ${p.quote}/USDT basis is real, ~±10bps), not a $1 peg.`);
     return notes;
   }, [pair, refName]);
 
@@ -184,6 +192,16 @@ export function ExecutionTab() {
 
       {/* controls */}
       <div style={{ display: 'flex', alignItems: 'center', gap: mobile ? 14 : 22, flexWrap: 'wrap', padding: '6px 18px 16px' }}>
+        <Field label="CHAIN">
+          <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+            {chainChips.map((c) => (
+              <button key={c} type="button" aria-pressed={d.chainToggles[c] !== false}
+                onClick={() => d.toggleChain(c)} style={pill(d.chainToggles[c] !== false)}>
+                {CHAINS[c].name.toUpperCase()}
+              </button>
+            ))}
+          </div>
+        </Field>
         <Field label="ASSET">
           {mobile ? (
             <select aria-label="Asset pair" value={pair} onChange={(e) => d.set('pair', e.target.value)} style={selStyle}>

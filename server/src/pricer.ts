@@ -1,11 +1,10 @@
-import { TOKENS, assetForToken } from '@shared';
+import { TOKENS, assetForTokenKey } from '@shared';
 
 /**
- * UsdPricer (docs/architecture.md: pair-terms reference) — shared by the poller (USD→token notional sizing) and
- * the stream (token→USD volume). Stables peg to $1; a base asset (MON/BTC/ETH)
- * is priced by its CEX via `assetUsd(assetKey)` (Bybit for MON, Binance for the
- * rest — routed through the reference registry). Fully asset-generic: it maps a
- * token → its base asset → USD price, so a new asset needs no pricer change.
+ * UsdPricer — shared by the poller (USD→token notional sizing) and adapters.
+ * Stables peg to $1; a base asset (ETH/BTC/BNB) is priced by its CEX via
+ * `assetUsd(assetKey)`. Fully asset-generic: it maps a token KEY → its base
+ * asset → USD price, so a new asset needs no pricer change.
  */
 export class UsdPricer {
   constructor(
@@ -21,21 +20,22 @@ export class UsdPricer {
     return this.pairMidFn?.(market) ?? 0;
   }
 
-  usdPerToken(symbol: string): number {
-    const t = TOKENS[symbol];
+  /** USD price for a TOKENS key (WETH/WBTC/USDC/…). */
+  usdPerToken(tokenKey: string): number {
+    const t = TOKENS[tokenKey];
     if (!t) return 0;
     if (t.stable) return 1;
-    const asset = assetForToken(t.address); // WMON→MON, WBTC→BTC, WETH→ETH
+    const asset = assetForTokenKey(tokenKey);
     return asset ? this.assetUsd(asset.key) : 0;
   }
 
   /** token amount (human units) for a USD notional. */
-  tokenForUsd(symbol: string, usd: number): number {
-    const px = this.usdPerToken(symbol);
+  tokenForUsd(tokenKey: string, usd: number): number {
+    const px = this.usdPerToken(tokenKey);
     return px > 0 ? usd / px : 0;
   }
 
-  usdForToken(symbol: string, amount: number): number {
-    return amount * this.usdPerToken(symbol);
+  usdForToken(tokenKey: string, amount: number): number {
+    return amount * this.usdPerToken(tokenKey);
   }
 }

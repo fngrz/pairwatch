@@ -7,7 +7,7 @@ import { checkReferenceStarvation } from '../datasource/live.js';
 
 const MON = { key: 'MON', symbol: 'MON', cex: 'bybit', cexSymbol: 'MONUSDT' };
 const BTC = { key: 'BTC', symbol: 'BTC', cex: 'binance', cexSymbol: 'BTCUSDT' };
-const WARN_MON = 'bybit feed has no MONUSDT mid — MON pairs are hidden (reference/markouts unavailable)';
+const WARN_MON = 'bybit feed has no MONUSDT mid — MON pairs are hidden (reference unavailable)';
 
 /** notes array that behaves like the source's: noteOnce dedupes, dropNote retracts. */
 const sink = () => {

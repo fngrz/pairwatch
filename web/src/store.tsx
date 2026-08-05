@@ -20,6 +20,9 @@ interface UiState {
   // per-venue on/off, keyed by VenueMeta.id. Defaults all registry venues on so
   // the reference benchmark still renders when no propAMM venue has a quote.
   venueToggles: Record<string, boolean>;
+  // per-chain on/off, keyed by ChainId — a filter over venue chips/rows.
+  // Defaults all chains on the first time each is seen.
+  chainToggles: Record<string, boolean>;
 }
 
 interface Dashboard extends UiState {
@@ -42,6 +45,7 @@ interface Dashboard extends UiState {
   // setters
   set: <K extends keyof UiState>(k: K, v: UiState[K]) => void;
   toggleVenue: (id: string) => void;
+  toggleChain: (id: string) => void;
   toggleTheme: () => void;
 }
 
@@ -61,8 +65,8 @@ function rowFor(q: QuoteSnapshot | null, venueId: string, market: string, size: 
 
 export function DashboardProvider({ children }: { children: ReactNode }) {
   const [ui, setUi] = useState<UiState>({
-    theme: initialTheme(), pair: 'MON/USDC', size: 100,
-    venueToggles: {},
+    theme: initialTheme(), pair: 'ETH/USDC', size: 100,
+    venueToggles: {}, chainToggles: {},
   });
   const [conn, setConn] = useState<'connecting' | 'live' | 'reconnecting'>('connecting');
   const [state, setState] = useState<MarketState | null>(null);
@@ -187,13 +191,15 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
     idsRef.current = venues.map((v) => v.id);
     setUi((s) => {
       const next = { ...s.venueToggles };
+      const chains = { ...s.chainToggles };
       let changed = false;
       for (const v of venues) {
         // baselines (standard-DEX comparison band) default OFF — an opt-in
         // overlay, per the product decision; everything else defaults on.
         if (!(v.id in next)) { next[v.id] = v.role !== 'baseline'; changed = true; }
+        if (v.chain && !(v.chain in chains)) { chains[v.chain] = true; changed = true; }
       }
-      return changed ? { ...s, venueToggles: next } : s;
+      return changed ? { ...s, venueToggles: next, chainToggles: chains } : s;
     });
   };
 
@@ -262,6 +268,7 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
     series: seriesRef.current, samples: samplesRef.current,
     set: (k, v) => setUi((s) => ({ ...s, [k]: v })),
     toggleVenue: (id) => setUi((s) => ({ ...s, venueToggles: { ...s.venueToggles, [id]: !s.venueToggles[id] } })),
+    toggleChain: (id) => setUi((s) => ({ ...s, chainToggles: { ...s.chainToggles, [id]: !s.chainToggles[id] } })),
     toggleTheme: () => {
       const theme: Theme = ui.theme === 'dark' ? 'light' : 'dark';
       // Side effects in the handler — NOT the state updater, which React may

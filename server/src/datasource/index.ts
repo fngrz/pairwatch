@@ -1,14 +1,10 @@
 import { EventEmitter } from 'node:events';
-import type {
-  DataSourceMode, MarketState, QuoteSnapshot, Fill, DailyVolume, StreamMessage,
-  LeaderboardResponse, GasResponse,
-} from '@shared';
-import { computeLeaderboard } from '../analytics.js';
+import type { DataSourceMode, MarketState, QuoteSnapshot, StreamMessage } from '@shared';
 
 /**
  * A DataSource produces the entire dashboard data model and streams updates.
- * LiveDataSource builds it from Monad RPC + Bybit; SimDataSource simulates it.
- * The server and frontend are identical across both (single-service — docs/architecture.md: system shape).
+ * LiveDataSource builds it from chain RPCs + Binance; SimDataSource simulates
+ * it. The server and frontend are identical across both (single-service).
  */
 export interface DataSource {
   readonly mode: DataSourceMode;
@@ -16,26 +12,15 @@ export interface DataSource {
   stop(): void;
   getState(): MarketState;
   getQuotes(): QuoteSnapshot;
-  getFills(): Fill[];
-  getVolume(): DailyVolume[];
-  /** Historical fills query (DB-backed for live, in-memory for sim). */
-  queryFills(opts: { sinceMs?: number; limit?: number }): Fill[];
-  /** Aggregated leaderboard/markout stats over the FULL window — computed here,
-   *  next to the rows, because shipping raw fills truncated the wide windows.
-   *  Async: the pass yields to the event loop (hundreds of thousands of rows
-   *  at 30d must not stall the quote stream). */
-  leaderboard(days: number): Promise<LeaderboardResponse>;
   /** The last ~60s of REAL quote ticks for one (market, size) — seeds the
    *  Execution chart so it never fabricates history (flat pre-fill). */
   quoteHistory(market: string, size: number): QuoteSnapshot[];
-  /** QUOTE_UPDATE_BURN: per-venue quote-update gas per UTC day (Volume tab). */
-  gasSeries(): GasResponse;
   on(ev: 'message', cb: (m: StreamMessage) => void): this;
   off(ev: 'message', cb: (m: StreamMessage) => void): this;
 }
 
 /** Quote-history ring length — matches the frontend chart window (N=120 samples
- *  ≈ 60s at the 500ms poll cadence). ~40 rows/snapshot × 120 ≈ 5k rows in memory. */
+ *  ≈ 60s at the poll cadence). */
 const QUOTE_HISTORY_N = 120;
 
 export abstract class BaseSource extends EventEmitter implements DataSource {
@@ -44,43 +29,10 @@ export abstract class BaseSource extends EventEmitter implements DataSource {
   abstract stop(): void;
   abstract getState(): MarketState;
   abstract getQuotes(): QuoteSnapshot;
-  abstract getFills(): Fill[];
-  abstract getVolume(): DailyVolume[];
 
   /** Rolling ring of the last QUOTE_HISTORY_N broadcast quote matrices — recorded
    *  at the emitMsg choke point so live + sim get it identically for free. */
   private quoteHist: QuoteSnapshot[] = [];
-
-  /** Default: aggregate the in-memory fill window (sim). Live overrides with a
-   *  keyset-paged SQLite scan + TTL cache. */
-  leaderboard(days: number): Promise<LeaderboardResponse> {
-    const now = Date.now();
-    const since = now - days * 86_400_000;
-    const rows = this.getFills()
-      .filter((f) => !f.pxApprox && f.ts >= since && f.ts <= now)
-      .sort((a, b) => a.ts - b.ts || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-    const makePass = () => {
-      let i = 0;
-      return () => rows.slice(i, (i += 5000));
-    };
-    return computeLeaderboard(makePass, days, now, (ids) => {
-      const want = new Set(ids);
-      return this.getFills().filter((f) => want.has(f.id));
-    });
-  }
-
-  /** Default: no gas series. Live reads daily_gas; sim synthesizes one. */
-  gasSeries(): GasResponse { return { days: [], approx: [] }; }
-
-  /** Default: filter the in-memory window. Live overrides with a DB query. */
-  queryFills(opts: { sinceMs?: number; limit?: number }): Fill[] {
-    const sinceMs = typeof opts.sinceMs === 'number' && Number.isFinite(opts.sinceMs) && opts.sinceMs > 0 ? opts.sinceMs : undefined;
-    const rawLimit = typeof opts.limit === 'number' && Number.isFinite(opts.limit) && opts.limit > 0 ? opts.limit : 1000;
-    const limit = Math.min(Math.floor(rawLimit), 50_000);
-    let fills = this.getFills();
-    if (sinceMs != null) fills = fills.filter((f) => f.ts >= sinceMs);
-    return [...fills].sort((a, b) => b.ts - a.ts).slice(0, limit);
-  }
 
   /** The retained ticks filtered to one (market, size) — oldest first, ready to
    *  replay into the chart buffer. Empty until the first poll after boot. */
@@ -88,7 +40,7 @@ export abstract class BaseSource extends EventEmitter implements DataSource {
     const out: QuoteSnapshot[] = [];
     for (const q of this.quoteHist) {
       const rows = q.rows.filter((r) => r.market === market && r.sizeUsd === size);
-      if (rows.length) out.push({ block: q.block, monUsd: q.monUsd, ts: q.ts, rows });
+      if (rows.length) out.push({ ts: q.ts, rows });
     }
     return out;
   }

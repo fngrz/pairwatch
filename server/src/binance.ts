@@ -1,6 +1,7 @@
 import WebSocket from 'ws';
 import { config } from './config.js';
-import type { WalkResult } from './bybit.js';
+
+export interface WalkResult { price: number; filledBase: number; filledFull: boolean }
 
 /**
  * Binance spot feed — the CEX reference for non-MON assets (BTC/ETH). Multi-symbol

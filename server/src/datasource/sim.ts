@@ -1,101 +1,51 @@
 import { BaseSource } from './index.js';
 import {
-  MARKETS, SIZES_USD, HISTORY_START_UTC, ASSETS, pairOf, cexForBase,
-  type DataSourceMode, type MarketState, type QuoteSnapshot, type QuoteRow,
-  type Fill, type DailyVolume, type VenueMeta, type Side, type FillCategory,
-  type GasResponse, type VenueGasDaily,
+  MARKETS, SIZES_USD, CHAINS, CHAIN_IDS, pairOf,
+  type DataSourceMode, type MarketState, type QuoteSnapshot, type QuoteRow, type VenueMeta,
 } from '@shared';
 import { config } from '../config.js';
 import { NoteBuffer } from '../notes.js';
-import { clamp, utcDay, nextId, annotateCex } from '../util.js';
-import { ADAPTERS, venueMeta, validateRegistry } from '../venues/registry.js';
+import { clamp, annotateCex } from '../util.js';
+import { venueMeta, validateRegistry } from '../venues/registry.js';
 
 /**
  * SimDataSource — a venue-agnostic simulator for offline/dev (`DATA_SOURCE=sim`).
- * It reads the venue registry (so the same adapters appear) and produces the
- * exact same generic contract the live source does: `venueId` quotes/fills and
- * `byVenue` daily volume. Per-venue quote/markout params are assigned
- * deterministically by registry order — no venue names are hardcoded.
+ * It reads the venue registry (so the same adapters appear, chains included)
+ * and produces the exact same generic contract the live source does.
  */
 
-/** Rough synthetic USD prices per base asset (dev only; the live source uses the CEX feeds). */
-const ASSET_PX: Record<string, number> = { MON: 0.01928, BTC: 98000, ETH: 3500 };
-const BASE_MON = ASSET_PX.MON;
+/** Rough synthetic USD prices per base asset (dev only). */
+const ASSET_PX: Record<string, number> = { BTC: 98000, ETH: 3500, BNB: 620 };
 
-interface SimFill extends Fill { bornMs: number; }
-interface Param { offset: number; half: number; slip: number; markoutBias: number; weight: number }
+interface Param { offset: number; half: number; slip: number }
 
 function rnd(): number { return Math.random() * 2 - 1; }
-/** deterministic string → [0,1) — stable per-(day,venue) sim jitter. */
-function hash01(s: string): number {
-  let h = 2166136261;
-  for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
-  return ((h >>> 0) % 10_000) / 10_000;
-}
-function wpick<T>(a: T[], w: number[]): T {
-  const r = Math.random() * w.reduce((x, y) => x + y, 0);
-  let c = 0;
-  for (let i = 0; i < a.length; i++) { c += w[i]; if (r < c) return a[i]; }
-  return a[a.length - 1];
-}
-function rhex(n: number): string {
-  let s = ''; const c = '0123456789abcdef';
-  for (let i = 0; i < n; i++) s += c[Math.floor(Math.random() * 16)];
-  return s;
-}
-function txS(): string { return '0x' + rhex(4) + '…' + rhex(4); }
 
 export class SimDataSource extends BaseSource {
   readonly mode: DataSourceMode = 'sim';
 
   private venues: VenueMeta[] = venueMeta();
-  private display: VenueMeta[] = this.venues.filter((v) => v.role === 'venue');
-  private baselines: VenueMeta[] = this.venues.filter((v) => v.role === 'baseline');
+  private display: VenueMeta[] = this.venues.filter((v) => v.role === 'venue' || v.role === 'baseline');
   private references: VenueMeta[] = this.venues.filter((v) => v.role === 'reference');
   private param: Record<string, Param> = {};
-  /** the sim's one note: what this data is. Raised at construction, not per
-   *  request, so its timestamp says when the process started. */
   private notes = new NoteBuffer();
 
   private px: Record<string, number> = { ...ASSET_PX };
-  /** MON price alias (the header/`monUsd`), backed by the per-asset price map. */
-  private get mon(): number { return this.px.MON; }
-  private set mon(v: number) { this.px.MON = v; }
-  /** synthetic USD price for a market's base asset. */
-  private basePx(market: string): number { const b = pairOf(market)?.base; return (b && this.px[b]) || this.px.MON || 1; }
-  private chg = 2.3;
-  private block = 84_500_000;
-  private days: DailyVolume[] = [];
-  private fills: SimFill[] = [];
+  private blocks: Record<string, number> = { arbitrum: 393_000_000, base: 36_500_000, bsc: 55_400_000 };
   private timer?: ReturnType<typeof setInterval>;
-  private pools: Record<string, string> = {};
-  private addrs: string[] = [];
-  private routers = ['Uniswap Universal Router', 'KyberSwap: Meta Aggregation', 'Relay: Approval Proxy V3', '1inch v6 Router', 'Odos Router v2'];
 
   constructor() {
     super();
-    // baselines simulate a standard-DEX cost envelope (design's UniV4 mock):
-    // wide half-spread, strong size sensitivity, slight positive offset.
-    this.baselines.forEach((v) => {
-      this.param[v.id] = { offset: 0.8, half: 9.0, slip: 4.2, markoutBias: 0, weight: 0 };
-    });
-    // deterministic per-venue params by registry order (venue 0 = tightest/heaviest).
+    // deterministic per-venue params by registry order (venue 0 = tightest).
     this.display.forEach((v, i) => {
-      this.param[v.id] = {
-        offset: -0.4 - i * 0.7, half: 1.2 + i * 0.7, slip: 1.0 + i * 1.3,
-        markoutBias: i === 0 ? 0.6 : i === 1 ? 0.0 : -0.4,
-        weight: Math.max(0.1, 0.55 - i * 0.22),
-      };
+      this.param[v.id] = { offset: -0.4 - i * 0.7, half: 1.2 + i * 0.9, slip: 1.0 + i * 1.3 };
     });
     this.notes.note('source.sim', 'simulated data — set DATA_SOURCE=live for on-chain quotes');
   }
 
   async start(): Promise<void> {
     validateRegistry(); // fail loud on a duplicate/invalid venue id (dev parity with live)
-    this.initEntities();
-    for (let i = 0; i < 220; i++) this.mutate();   // warm the walk so opening quotes look settled
-    this.seedHistory();
-    this.seedFills();
+    for (let i = 0; i < 220; i++) this.mutate(); // warm the walk so opening quotes look settled
     this.timer = setInterval(() => this.tick(), config.quoteIntervalMs);
   }
   stop(): void { if (this.timer) clearInterval(this.timer); }
@@ -103,54 +53,21 @@ export class SimDataSource extends BaseSource {
   // ── reads ─────────────────────────────────────────────────────────────────
   getState(): MarketState {
     return {
-      chainId: 143, block: this.block, monUsd: this.mon, monChangePct: this.chg,
-      takerBps: config.takerBps, markets: [...MARKETS], sizesUsd: [...SIZES_USD],
+      chains: CHAIN_IDS.map((id) => ({ id, name: CHAINS[id].name, block: this.blocks[id] ?? 0 })),
+      takerBps: config.binanceTakerBps,
+      markets: [...MARKETS], sizesUsd: [...SIZES_USD],
       quoteCadenceMs: config.quoteIntervalMs, source: 'sim', venues: this.venues,
       notes: this.notes.list(),
     };
   }
-  getQuotes(): QuoteSnapshot { return { block: this.block, monUsd: this.mon, ts: Date.now(), rows: this.buildMatrix() }; }
-  getFills(): Fill[] { return this.fills.map(stripFill); }
-  getVolume(): DailyVolume[] { return this.days.map((d) => ({ ...d, byVenue: { ...d.byVenue } })); }
+  getQuotes(): QuoteSnapshot { return { ts: Date.now(), rows: this.buildMatrix() }; }
 
-  /** QUOTE_UPDATE_BURN, simulated. Which venues have a series mirrors live
-   *  exactly: the adapters that declare gasSources() (venue-agnostic — a venue
-   *  with an external oracle simply never declares the hook). Values are
-   *  deterministic per (day, venue) so polls don't flicker; today's partial
-   *  bucket scales with the elapsed day fraction like real accrual. */
-  gasSeries(): GasResponse {
-    const gasAdapters = ADAPTERS.filter((a) => typeof a.gasSources === 'function');
-    const vids: string[] = [];
-    const approx: string[] = [];
-    for (const a of gasAdapters) {
-      const v = a.venues()[0];
-      if (!v) continue;
-      vids.push(v.id);
-      // 'blocks'-mode venues are estimates (≈). Before discovery the source
-      // can't be enumerated (throws) — those are exactly the sampled ones.
-      try { if (a.gasSources!().some((s) => s.mode === 'blocks')) approx.push(v.id); }
-      catch { approx.push(v.id); }
-    }
-    // venue-lifetime like live: each venue's series runs from its sinceUtc
-    // (clamped to the sim's own history start).
-    const sinceOf = new Map(this.venues.map((v) => [v.id, v.sinceUtc ?? '']));
-    const dayFrac = Math.max(0.02, (Date.now() - Date.parse(`${utcDay()}T00:00:00Z`)) / 86_400_000);
-    const days = this.days
-      .map((d) => {
-        const byVenue: Record<string, VenueGasDaily> = {};
-        vids.forEach((vid, i) => {
-          const since = sinceOf.get(vid) ?? '';
-          if (since && d.utcDay < since) return; // venue didn't exist yet
-          const j = 0.94 + 0.12 * hash01(d.utcDay + vid);
-          const scale = (d.partial ? dayFrac : 1) * j;
-          byVenue[vid] = { mon: (820 - i * 185) * scale, txs: Math.round((3300 - i * 740) * scale) };
-        });
-        return { utcDay: d.utcDay, partial: d.partial, byVenue };
-      });
-    return { days, approx };
+  // ── quote model ───────────────────────────────────────────────────────────
+  private basePx(market: string): number {
+    const b = pairOf(market)?.base;
+    return (b && this.px[b]) || 1;
   }
 
-  // ── quote model ─────────────────────────────────────────────────────────────
   private quoteAt(id: string, market: string, size: number): { bidBps: number; askBps: number; bidPx: number; askPx: number } {
     const mid = this.basePx(market);
     const p = this.param[id];
@@ -161,58 +78,51 @@ export class SimDataSource extends BaseSource {
     return { bidBps: bid, askBps: ask, bidPx: mid * (1 + bid / 1e4), askPx: mid * (1 + ask / 1e4) };
   }
 
+  /** which markets a sim venue quotes: on-chain venues only quote pairs whose
+   *  tokens exist on their chain — mirror that with a simple split so the sim
+   *  shows honest per-chain coverage. */
+  private marketsFor(v: VenueMeta): string[] {
+    if (!v.chain) return [...MARKETS];
+    return MARKETS.filter((m) => {
+      if (m === 'WBTC/USDC') return v.chain === 'arbitrum';
+      if (m === 'cbBTC/USDC') return v.chain === 'base';
+      if (m === 'BTCB/USDC' || m === 'BNB/USDC') return v.chain === 'bsc';
+      return true; // ETH/USDC everywhere
+    });
+  }
+
   private buildMatrix(): QuoteRow[] {
     const ts = Date.now();
     const rows: QuoteRow[] = [];
     for (const v of this.display) {
-      for (const market of MARKETS) {
+      for (const market of this.marketsFor(v)) {
         for (const size of SIZES_USD) {
           const q = this.quoteAt(v.id, market, size);
-          const sizeStep = Math.log10(size / 100);
           rows.push({
             venueId: v.id, market, sizeUsd: size,
             bidBps: q.bidBps, askBps: q.askBps, bidPx: q.bidPx, askPx: q.askPx,
             spreadBps: q.askBps - q.bidBps,
             filledFull: size < 100000,
-            feeBps: v.kind === 'amm' ? 0.3 + 0.04 * sizeStep : 0,
+            feeBps: v.kind === 'amm' ? 5 : 0,
             ts,
           });
         }
       }
     }
-    // baseline (standard-DEX band) rows — quote-only, exec page. Fee tier label
-    // parity with live: feeBps = the mock pool's tier (0.05% → 5bps).
-    for (const v of this.baselines) {
+    // reference (CEX) taker rows: a tight symmetric band + the taker fee.
+    const refRows: QuoteRow[] = [];
+    for (const ref of this.references) {
+      const takerBps = config.binanceTakerBps;
+      const half = 0.15 + takerBps;
       for (const market of MARKETS) {
+        const mid = this.basePx(market);
         for (const size of SIZES_USD) {
-          const q = this.quoteAt(v.id, market, size);
-          rows.push({
-            venueId: v.id, market, sizeUsd: size,
-            bidBps: q.bidBps, askBps: q.askBps, bidPx: q.bidPx, askPx: q.askPx,
-            spreadBps: q.askBps - q.bidBps,
-            filledFull: true, feeBps: 5, ts,
+          refRows.push({
+            venueId: ref.id, market, sizeUsd: size,
+            bidBps: -half, askBps: half, bidPx: mid * (1 - half / 1e4), askPx: mid * (1 + half / 1e4),
+            spreadBps: 2 * half, filledFull: true, feeBps: takerBps, ts,
           });
         }
-      }
-    }
-    // reference (CEX) taker rows: routed per market (Bybit for MON, Binance for
-    // BTC/ETH), a tight symmetric band + that CEX's taker fee.
-    const refRows: QuoteRow[] = [];
-    const refIds = new Set(this.references.map((r) => r.id));
-    for (const market of MARKETS) {
-      const base = pairOf(market)?.base ?? 'MON';
-      const refId = cexForBase(base);
-      if (!refIds.has(refId)) continue;
-      const takerBps = refId === 'binance' ? config.binanceTakerBps : config.takerBps;
-      const half = 0.15 + takerBps;
-      const mid = this.basePx(market);
-      for (const size of SIZES_USD) {
-        const bid = -half, ask = half;
-        refRows.push({
-          venueId: refId, market, sizeUsd: size,
-          bidBps: bid, askBps: ask, bidPx: mid * (1 + bid / 1e4), askPx: mid * (1 + ask / 1e4),
-          spreadBps: ask - bid, filledFull: true, feeBps: takerBps, ts,
-        });
       }
     }
     annotateCex(rows, refRows);
@@ -220,11 +130,10 @@ export class SimDataSource extends BaseSource {
   }
 
   private mutate(): void {
-    for (const key of Object.keys(ASSETS)) {
-      const anchor = ASSET_PX[key] ?? 1;
+    for (const key of Object.keys(ASSET_PX)) {
+      const anchor = ASSET_PX[key];
       this.px[key] = clamp((this.px[key] ?? anchor) * (1 + rnd() * 0.0006), anchor * 0.95, anchor * 1.05);
     }
-    this.chg = clamp(this.chg + rnd() * 0.05, -8, 8);
     for (const v of this.display) {
       const p = this.param[v.id];
       p.offset += rnd() * 0.15; p.half += rnd() * 0.08;
@@ -234,116 +143,10 @@ export class SimDataSource extends BaseSource {
     }
   }
 
-  // ── volume history (byVenue) ────────────────────────────────────────────────
-  private weights(): number[] { return this.display.map((v) => this.param[v.id].weight); }
-
-  private splitAcross(total: number, sw: number): Record<string, { usd: number; swaps: number }> {
-    const ws = this.weights();
-    const sumW = ws.reduce((a, b) => a + b, 0) || 1;
-    const byVenue: Record<string, { usd: number; swaps: number }> = {};
-    let swLeft = sw;
-    this.display.forEach((v, i) => {
-      const frac = ws[i] / sumW;
-      const swaps = i === this.display.length - 1 ? swLeft : Math.round(sw * frac);
-      swLeft -= swaps;
-      byVenue[v.id] = { usd: total * frac * 1e6, swaps: Math.max(0, swaps) };
-    });
-    return byVenue;
-  }
-
-  private seedHistory(): void {
-    const start = Date.parse(HISTORY_START_UTC + 'T00:00:00Z');
-    const today = Date.parse(utcDay() + 'T00:00:00Z');
-    const n = Math.max(2, Math.round((today - start) / 86_400_000) + 1);
-    for (let i = 0; i < n; i++) {
-      const dt = new Date(start + i * 86_400_000);
-      const ramp = Math.min(1, i / 20);
-      let total = 0.06 + ramp * ramp * (3.2 + Math.random() * 1.8);
-      if (Math.random() < 0.13) total *= 1.5 + Math.random() * 1.5;
-      const partial = i === n - 1;
-      if (partial) total *= 0.42;
-      const sw = Math.round(total * (95 + Math.random() * 45));
-      this.days.push({ utcDay: dt.toISOString().slice(0, 10), byVenue: this.splitAcross(total, sw), partial });
-    }
-  }
-  private bumpVolume(): void {
-    const d = this.days[this.days.length - 1];
-    if (!d) return;
-    const add = (0.004 + Math.random() * 0.02);
-    const swAdd = Math.round(1 + Math.random() * 2);
-    const inc = this.splitAcross(add, swAdd);
-    for (const [id, vd] of Object.entries(inc)) {
-      const cur = (d.byVenue[id] ??= { usd: 0, swaps: 0 });
-      cur.usd += vd.usd; cur.swaps += vd.swaps;
-    }
-  }
-
-  // ── fills ─────────────────────────────────────────────────────────────────
-  private initEntities(): void {
-    for (const v of this.display) for (const m of MARKETS) this.pools[v.id + m] = txS();
-    this.addrs = Array.from({ length: 14 }, () => txS());
-  }
-
-  private makeFill(ageSec: number, big: boolean): SimFill {
-    const market = MARKETS[Math.floor(Math.random() * MARKETS.length)];
-    const side: Side = Math.random() < 0.5 ? 'buy' : 'sell';
-    const v = this.display.length ? wpick(this.display, this.weights()) : this.venues[0];
-    const cr = Math.random();
-    const cat: FillCategory = cr < 0.14 ? 'ROUTER' : cr < 0.22 ? 'AGG' : cr < 0.34 ? 'CEX/DEX' : 'DIRECT';
-    const usd = big ? 60000 + Math.random() * 640000 : (Math.random() < 0.72 ? 50 + Math.random() * 9000 : 9000 + Math.random() * 90000);
-    const execPx = this.basePx(market) * (1 + rnd() * 0.0009);
-    const e0 = (this.param[v.id]?.markoutBias ?? 0) + rnd() * 1.6;
-    const ss = side === 'buy' ? 1 : -1;
-    let dd = 0;
-    const mk: number[] = [e0];
-    for (const h of [5, 10, 30, 60]) { dd += rnd() * Math.sqrt(h) * 1.05; mk.push(e0 + ss * dd); }
-    const pool = this.pools[v.id + market] ?? txS();
-    const to = (cat === 'ROUTER' || cat === 'AGG')
-      ? this.routers[Math.floor(Math.random() * this.routers.length)]
-      : (Math.random() < 0.85 ? this.addrs[Math.floor(Math.random() * this.addrs.length)] : txS());
-    const bornMs = Date.now() - ageSec * 1000;
-    return {
-      id: nextId('sim'), bornMs,
-      venueId: v.id, market, side, category: cat,
-      usd, baseAmount: usd / execPx, execPx,
-      txHash: txS(), to, pool,
-      blockNumber: Math.max(1, this.block - Math.round(ageSec / 0.4)),
-      ts: bornMs, markoutsBps: mk,
-    };
-  }
-
-  private seedFills(): void {
-    for (let i = 0; i < 260; i++) this.fills.push(this.makeFill(Math.random() * 86400, Math.random() < 0.18));
-    const recent: SimFill[] = [];
-    for (let i = 0; i < 48; i++) recent.push(this.makeFill(Math.random() * 85, Math.random() < 0.12));
-    recent.sort((a, b) => a.bornMs - b.bornMs);
-    this.fills.push(...recent);
-    this.fills.sort((a, b) => a.bornMs - b.bornMs);
-    if (this.fills.length > 360) this.fills = this.fills.slice(-360);
-  }
-
-  private spawnFill(): void {
-    if (Math.random() < 0.55) {
-      const f = this.makeFill(0, Math.random() < 0.14);
-      this.fills.push(f);
-      if (this.fills.length > 360) this.fills.shift();
-      this.emitMsg({ ch: 'fill', data: stripFill(f) });
-    }
-  }
-
   private tick(): void {
     this.mutate();
-    this.block += 2;
-    this.bumpVolume();
-    this.spawnFill();
+    for (const id of CHAIN_IDS) this.blocks[id] += id === 'arbitrum' ? 4 : id === 'base' ? 1 : 1;
     this.emitMsg({ ch: 'state', data: this.getState() });
     this.emitMsg({ ch: 'quotes', data: this.getQuotes() });
-    const last = this.days[this.days.length - 1];
-    if (last) this.emitMsg({ ch: 'volume', data: { ...last, byVenue: { ...last.byVenue } } });
   }
-}
-
-function stripFill(f: SimFill): Fill {
-  const { bornMs, ...rest } = f;
-  return rest;
 }

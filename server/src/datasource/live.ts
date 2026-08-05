@@ -1,34 +1,20 @@
 import { BaseSource } from './index.js';
 import {
-  MARKETS, SIZES_USD, MARKOUT_HORIZONS, ASSETS, PAIRS, pairOf,
-  type DataSourceMode, type MarketState, type QuoteSnapshot, type QuoteRow, type Fill, type DailyVolume,
-  type LeaderboardResponse, type GasResponse, type NoteCode,
+  MARKETS, SIZES_USD, ASSETS, CHAINS,
+  type ChainId, type DataSourceMode, type MarketState, type QuoteSnapshot, type QuoteRow, type ChainStatus,
 } from '@shared';
-import { computeLeaderboard } from '../analytics.js';
-import { FillAttributor } from '../attribution.js';
-import { pairMidSeries } from '../history/cex.js';
-import { GasTracker } from '../gas.js';
 import { config } from '../config.js';
-import { publicClient, getLogsChunked, probeChain, blockAtOrAfter, onRpcEvent, rpcStatus } from '../chain/rpc.js';
+import { allChains, type ChainContext } from '../chain/rpc.js';
 import { UsdPricer } from '../pricer.js';
-import { VolumeStore } from '../db.js';
 import { NoteBuffer } from '../notes.js';
-import { utcDay, annotateCex } from '../util.js';
-import { seedSources } from './seed.js';
-import { ADAPTERS, REFERENCES, venueMeta, venueIds, allVenueIds, validateRegistry } from '../venues/registry.js';
-import type { AdapterContext, LogBundle, LogSource, VenueAdapter } from '../venues/adapter.js';
-
-const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+import { annotateCex } from '../util.js';
+import { ADAPTERS, REFERENCES, venueMeta, validateRegistry } from '../venues/registry.js';
+import type { AdapterContext, VenueAdapter } from '../venues/adapter.js';
 
 /** Reference-feed starvation lifecycle for the base assets.
  *
- * A starved base asset hides its pairs (no reference rows, no bps anchors, no
- * markouts), so the warning must be LOUD — but it must also CLEAR when the feed
- * recovers. It previously did not: `noteOnce` is sticky for the process
- * lifetime, so one transient Bybit blip left prod serving "MON pairs are
- * hidden" for hours while MON quotes were visibly live. Recovery now drops the
- * stale warning and announces, same shape as the RPC breaker's snap-back note.
- *
+ * A starved base asset hides its pairs (no reference rows, no bps anchors), so
+ * the warning must be LOUD — but it must also CLEAR when the feed recovers.
  * Control flow is pure with injected note sinks so the transitions are
  * unit-tested without standing up a live source (see reference-notes.test.ts).
  */
@@ -40,7 +26,7 @@ export function checkReferenceStarvation(
   io: { warn: (m: string) => void; clear: (m: string) => void; announce: (m: string) => void },
 ): void {
   for (const a of assets) {
-    const warning = `${a.cex} feed has no ${a.cexSymbol} mid — ${a.symbol} pairs are hidden (reference/markouts unavailable)`;
+    const warning = `${a.cex} feed has no ${a.cexSymbol} mid — ${a.symbol} pairs are hidden (reference unavailable)`;
     if (midOf(a.key) <= 0) {
       if (!starvedSince.has(a.key)) starvedSince.set(a.key, now);
       io.warn(warning);
@@ -57,8 +43,8 @@ export function checkReferenceStarvation(
   }
 }
 
-/** Consecutive empty quote cycles before a venue is called dark. At the 500ms
- *  quote cadence that is ~10s: long enough that one RPC blip inside a venue's
+/** Consecutive empty quote cycles before a venue is called dark. At the 1s
+ *  quote cadence that is ~20s: long enough that one RPC blip inside a venue's
  *  own multicall is not an outage, short enough to catch the real thing. */
 export const QUOTE_DARK_CYCLES = 20;
 
@@ -69,15 +55,7 @@ export const QUOTE_DARK_CYCLES = 20;
  * says nothing: a venue switching itself off and an adapter whose ABI drifted
  * look identical. Adapters that can dig out a reason do (venues/quote-health.ts)
  * and this stands down for them, but the check lives here so a venue going dark
- * is reported whether or not its adapter's author thought about it — including
- * adapters not written yet.
- *
- * No time-of-day or lookback rule on purpose: "has it quoted recently" needs
- * persistence to survive a restart and then goes BLIND on exactly the long
- * outages that matter most. Emptiness is judged only against the run of empty
- * cycles, so the signal never expires. Callers gate on boot warmup (references
- * start cold) and on RPC health (during failover everything is empty and the
- * rpc.* note already explains it).
+ * is reported whether or not its adapter's author thought about it.
  */
 export function checkQuoteOutage(
   venues: readonly { id: string; name: string }[],
@@ -95,939 +73,157 @@ export function checkQuoteOutage(
     const run = (emptyRuns.get(v.id) ?? 0) + 1;
     emptyRuns.set(v.id, run);
     if (run < QUOTE_DARK_CYCLES || dark.has(v.id)) continue;
-    // The adapter already said WHY, so it owns this venue's outage telemetry
-    // BOTH ways: standing down here but still marking it dark would let the
-    // core announce a second, vaguer recovery alongside the adapter's own.
     if (io.explained(v.id)) continue;
     dark.add(v.id); // only ever holds venues this check itself reported
     io.warn(v.id, `${v.name} is not quoting — no rows for ${run} consecutive cycles (venue offline, or its adapter no longer matches the contract)`);
   }
 }
 
-/** Hold a deep history crawl while the RPC runs on a backup: the live tail and
- *  quote ticks keep the backup's rate budget; crawls resume on the primary.
- *  (Cursors/accumulators simply wait — nothing is lost or restarted.) */
-async function holdWhileDegraded(): Promise<boolean> {
-  const wasDegraded = rpcStatus().degraded;
-  while (rpcStatus().degraded) await sleep(15_000);
-  return wasDegraded;
-}
-
 /**
- * LiveDataSource — real Monad RPC + CEX reference, run as a persist-forward
- * indexer. It is entirely venue-agnostic: every venue is a registered adapter
- * (server/src/venues/registry.ts) and the core only ever sees `venueId`.
+ * LiveDataSource — real chain RPCs (one per tracked chain) + the CEX reference.
+ * Execution-only: it polls every adapter's quote() at the quote cadence and
+ * serves the merged cross-chain quote matrix. Entirely venue-agnostic: every
+ * venue is a registered adapter and the core only ever sees `venueId`.
  *
- *  - quotes: each adapter's quote() (contract reads) + the CEX reference walk.
- *  - fills:  each adapter declares logSources(); the core getLogs's them and
- *    hands them back to decode(); fills are priced by the adapter, bucketed into
- *    UTC-day per-venue volume, and joined to the reference mid for markouts.
- *  - history: the SQLite DB is authoritative. On boot we load persisted days +
- *    lastProcessedBlock, run each adapter's optional backfill() (deep history
- *    seed), and either gap-fill from the last processed block or start forward.
+ * A dead chain degrades (its venues emit no rows, an amber note explains why)
+ * instead of killing the service; boot fails only when EVERY chain is down.
  */
 export class LiveDataSource extends BaseSource {
   readonly mode: DataSourceMode = 'live';
 
   private pricer = new UsdPricer((key) => REFERENCES.assetUsd(key), (market) => REFERENCES.midForPair(market));
-  private store = new VolumeStore(config.dbPath);
-  /** QUOTE_UPDATE_BURN accrual — destination-keyed per-venue keeper gas. */
-  private gas = new GasTracker(publicClient, this.store, ADAPTERS, (code, msg, venue) => this.noteOnce(code, msg, venue), () => rpcStatus().degraded);
-  /** fill attribution — UNKNOWN → DIRECT / "Router - X" from tx.to (best-effort;
-   *  stays on during failover — per-fill lookups are live-path cheap, unlike crawls). */
-  private attributor = new FillAttributor(publicClient, ADAPTERS);
-  /** shared infra handed to every adapter (they don't import globals), built
-   *  once PER ADAPTER so every note it raises carries its own venue id without
-   *  the adapter repeating that at each call site. */
+  /** chains that passed the boot probe — the only ones polled. */
+  private liveChains: ChainContext[] = [];
+  private blockByChain = new Map<ChainId, number>();
+  /** shared infra handed to every adapter, built once PER ADAPTER so notes
+   *  carry the right venue id and reads hit the adapter's own chain. */
   private ctxCache = new WeakMap<VenueAdapter, AdapterContext>();
   private ctxFor(a: VenueAdapter): AdapterContext {
     let ctx = this.ctxCache.get(a);
     if (!ctx) {
-      const venue = this.vidOf(a);
+      const venue = a.venues()[0]?.id;
+      const chain = this.liveChains.find((c) => c.id === a.chain);
+      if (!chain) throw new Error(`no live chain context for '${a.chain}'`);
       ctx = {
-        client: publicClient,
-        getLogs: getLogsChunked,
+        client: chain.client,
         pricer: this.pricer,
         config,
-        // deduped: discovery notes repeat verbatim on every 10-min rediscover
-        // and were accumulating unbounded ("Metric: 3 pool(s)" × N).
         note: (code, msg) => this.noteOnce(code, msg, venue),
       };
       this.ctxCache.set(a, ctx);
     }
     return ctx;
   }
-  /** the adapter's primary venue id — what its notes are stamped with. */
-  private vidOf(a: VenueAdapter): string | undefined { return a.venues()[0]?.id; }
 
-  private quotes: QuoteSnapshot = { block: 0, monUsd: 0, ts: 0, rows: [] };
-  private days: DailyVolume[] = [];
-  private fills: Fill[] = [];
-  private pending = new Set<Fill>();
-  private dirty = new Set<Fill>();
-  /** ids already counted into the volume buckets (kept in sync with the fills
-   *  window) — makes ingest idempotent so a re-decode never double-counts. */
-  private countedIds = new Set<string>();
-  /** CEX mid history per PAIR (market symbol), in the pair's own terms (wrap
-   *  basis + stable cross applied) — the markout anchors. Keyed per pair, not per
-   *  base, because MON/USDC and MON/USDT0 mark against different mids. */
-  private midHist = new Map<string, { t: number; mid: number }[]>();
-  private lastBlock = 0n;
-  /** chain head captured at boot — the upper bound for on-chain backfill (the
-   *  live tail owns every block after it, so the two never overlap). */
-  private bootHead = 0n;
-  /** process start — grace period before "reference feed has no mid" notes. */
+  private quotes: QuoteSnapshot = { ts: 0, rows: [] };
   private bootMs = Date.now();
   private quoteTimer?: ReturnType<typeof setTimeout>;
-  private tailTimer?: ReturnType<typeof setTimeout>;
-  private loopsStopped = false;
-  private persistTimer?: ReturnType<typeof setInterval>;
+  private loopStopped = false;
   private rediscoverTimer?: ReturnType<typeof setInterval>;
-  private remarkTimer?: ReturnType<typeof setInterval>;
-  /** re-entrancy guard shared by the boot onboarding chain and the retry timer
-   *  — two remark walks over the same cursors must never interleave. */
-  private remarkRunning = false;
-  /** the served notes window (server/src/notes.ts): sanitized, stamped with a
-   *  code + level, deduped, and capped without letting one chatty subsystem
-   *  evict everything else. */
   private notes = new NoteBuffer();
-  /** base asset key → when its reference mid went dark (checkReferenceStarvation). */
   private starvedSince = new Map<string, number>();
-  /** venue id → run of consecutive empty quote cycles, and the set already
-   *  reported dark (checkQuoteOutage). In memory on purpose: nothing here
-   *  needs to survive a restart, since a still-dark venue re-earns its run. */
   private quoteEmptyRuns = new Map<string, number>();
   private quoteDark = new Set<string>();
-  private block = 0;
-  /** all registered venue ids — a fill/quote carrying an unknown id is dropped
-   *  (a plugin bug must not silently store data the UI can't render). */
-  private knownVenueIds = new Set<string>();
 
   async start(): Promise<void> {
-    // Fail loud on a misconfigured registry (duplicate/invalid venue id) before
-    // touching the network — a colliding id would silently merge two venues.
     validateRegistry();
-    this.knownVenueIds = venueIds();
-    // RPC failover events (switch / all-down / recovery) land in state.notes.
-    // Subscribed BEFORE the boot probe so a degraded start is on the record.
-    onRpcEvent((e) => this.noteOnce(e.code, e.msg));
-    // Fail fast when NO endpoint serves or the primary is on the wrong chain
-    // (docs/architecture.md: operations) rather than half-start; a dead primary
-    // with a healthy backup boots degraded instead of failing.
-    const probe = await probeChain();
-    if (!probe.ok) throw new Error(`Monad RPC sanity check failed (${probe.reason}). Set DATA_SOURCE=sim to run offline.`);
+
+    // Probe every configured chain; a dead chain degrades the venues on it
+    // (loud note), a fully dead board is fatal.
+    const probes = await Promise.all(allChains().map(async (c) => ({ c, probe: await c.probe() })));
+    for (const { c, probe } of probes) {
+      if (probe.ok) {
+        this.liveChains.push(c);
+        this.blockByChain.set(c.id, probe.block);
+        // RPC failover events (switch / all-down / recovery) land in state.notes.
+        c.onRpcEvent((e) => this.noteOnce(e.code, `[${c.id}] ${e.msg}`));
+      } else {
+        this.noteOnce('chain.down', `${CHAINS[c.id].name} RPC sanity check failed (${probe.reason}) — its venues are offline this run`);
+      }
+    }
+    if (!this.liveChains.length) throw new Error('no chain RPC passed the boot sanity check. Set DATA_SOURCE=sim to run offline.');
 
     await REFERENCES.start();
-    // discover every venue's markets/pools (adapters hold their own state).
-    for (const a of ADAPTERS) {
+    for (const a of this.pollableAdapters()) {
       try { await a.discover(this.ctxFor(a)); }
-      catch (e) { this.note('venue.discovery.failed', `${a.venues()[0]?.name ?? 'venue'} discovery failed: ${(e as Error).message}`, this.vidOf(a)); }
+      catch (e) { this.note('venue.discovery.failed', `${a.venues()[0]?.name ?? 'venue'} discovery failed: ${(e as Error).message}`, a.venues()[0]?.id); }
     }
-
-    await this.initHistory();
 
     await this.poll().catch(() => undefined);
-    // Quotes and the fills tail run as INDEPENDENT self-scheduling loops: the
-    // old shared setInterval skipped overlapping fires, so one slow phase
-    // quantized the whole cadence to interval multiples (a 600ms tick became a
-    // 1s cadence) and log tailing stretched quote freshness. Chaining runs the
-    // next pass as soon as the previous finishes (floored at the interval), so
-    // cadence = max(interval, duration) — never rounded up.
-    this.scheduleLoop('quote');
-    this.scheduleLoop('tail');
-    this.persistTimer = setInterval(() => this.persist(), config.persistMs);
+    this.scheduleLoop();
     this.rediscoverTimer = setInterval(() => { void this.rediscover(); }, config.rediscoverMs);
-    // seed deep history in the BACKGROUND — never blocks boot or the live tail.
-    if (config.backfillEnabled || config.markoutBackfill) void this.backgroundHistory();
-    // quote-update gas: its own cursor + loop (first pass covers the shallow
-    // history horizon, later passes tail forward) — independent of the fills
-    // pipeline on purpose: a gas-source failure must never hold the fill cursor.
-    if (config.gasMetric) this.gas.start();
-    // Deferred markout backfills retry on a TIMER, not just at boot: a month's
-    // CEX archive publishes days after month end, and "marks itself when it
-    // lands" must not depend on a deploy happening to restart the process. Each
-    // sweep is cheap when nothing is markable (per-venue SQL for candidates +
-    // a HEAD probe per missing dump month — no RPC, no downloads).
-    if (config.markoutBackfill) this.remarkTimer = setInterval(() => { void this.remarkSweep(); }, config.markoutRetryMs);
-  }
-
-  /** Background history stages, in product-value order: onboarding markouts
-   *  first (bounded ~30d — populates the leaderboard window a viewer actually
-   *  sees), THEN the deep venue-lifetime volume backfill (can run for hours).
-   *  Re-invoked by the rediscovery timer while seeds are pending (a venue whose
-   *  pools were quarantined at boot must seed once they recover — same
-   *  process, not just next deploy); the guard keeps one chain in flight. */
-  private historyRunning = false;
-  private async backgroundHistory(): Promise<void> {
-    if (this.historyRunning) return;
-    this.historyRunning = true;
-    try {
-      if (config.markoutBackfill) {
-        try { await this.markoutOnboarding(); }
-        catch (e) { this.noteOnce('markout.paused', `markout onboarding stopped: ${(e as Error).message}; retried automatically`); }
-      }
-      if (config.backfillEnabled) await this.backfillOnchain();
-    } finally {
-      this.historyRunning = false;
-    }
-  }
-
-  /** true while any fill-landing venue still awaits a one-time history seed. */
-  private seedsPending(): boolean {
-    return ADAPTERS.some((a) => {
-      const v = a.venues()[0];
-      if (!v?.id || v.role !== 'venue') return false;
-      return (config.backfillEnabled && !!a.backfillFromUtc && this.store.getMeta(`backfill_done_${v.id}`) !== '1')
-        || (config.markoutBackfill && this.store.getMeta(`mkfill_done_${v.id}`) !== '1');
-    });
   }
 
   stop(): void {
-    this.loopsStopped = true;
+    this.loopStopped = true;
     if (this.quoteTimer) clearTimeout(this.quoteTimer);
-    if (this.tailTimer) clearTimeout(this.tailTimer);
-    if (this.persistTimer) clearInterval(this.persistTimer);
     if (this.rediscoverTimer) clearInterval(this.rediscoverTimer);
-    if (this.remarkTimer) clearInterval(this.remarkTimer);
-    this.gas.stop();
-    this.persist();
     REFERENCES.stop();
-    this.store.close();
   }
 
-  /** QUOTE_UPDATE_BURN series — straight from daily_gas (tiny table). */
-  gasSeries(): GasResponse {
-    return { days: this.store.gasDays(utcDay()), approx: this.gas.approxVenueIds() };
+  /** adapters whose chain passed the boot probe. */
+  private pollableAdapters(): VenueAdapter[] {
+    const live = new Set(this.liveChains.map((c) => c.id));
+    return ADAPTERS.filter((a) => live.has(a.chain));
   }
 
   /** Periodically re-run each adapter's discover() so mid-run or missed pool
-   *  state self-heals from its authoritative source (review #2). Adapters merge
-   *  (never wipe) their cache, so a transient failure here is harmless. */
+   *  state self-heals from its authoritative source. Adapters merge (never
+   *  wipe) their cache, so a transient failure here is harmless. */
   private async rediscover(): Promise<void> {
-    for (const a of ADAPTERS) {
+    for (const a of this.pollableAdapters()) {
       try { await a.discover(this.ctxFor(a)); }
-      catch (e) { this.noteOnce('venue.discovery.failed', `${a.venues()[0]?.name ?? 'venue'} re-discovery failed: ${(e as Error).message}`, this.vidOf(a)); }
+      catch (e) { this.noteOnce('venue.discovery.failed', `${a.venues()[0]?.name ?? 'venue'} re-discovery failed: ${(e as Error).message}`, a.venues()[0]?.id); }
     }
-    // seeds deferred at boot (pools quarantined / not discovered) retry here —
-    // no-op when everything is seeded, and the in-flight guard makes an extra
-    // kick free while a multi-hour backfill is still running.
-    if (this.seedsPending()) void this.backgroundHistory();
   }
 
   getState(): MarketState {
+    const chains: ChainStatus[] = allChains().map((c) => ({
+      id: c.id,
+      name: CHAINS[c.id].name,
+      block: this.blockByChain.get(c.id) ?? 0,
+      rpc: this.liveChains.includes(c) ? c.rpcStatus() : { active: 'none', degraded: false, down: true },
+    }));
     return {
-      chainId: 143, block: this.block, monUsd: REFERENCES.assetUsd('MON'), monChangePct: REFERENCES.changePctFor('MON'),
-      takerBps: config.takerBps, markets: [...MARKETS], sizesUsd: [...SIZES_USD],
+      chains,
+      takerBps: config.binanceTakerBps,
+      markets: [...MARKETS], sizesUsd: [...SIZES_USD],
       quoteCadenceMs: config.quoteIntervalMs, source: 'live', venues: venueMeta(), notes: this.notes.list(),
-      rpc: rpcStatus(),
     };
   }
   getQuotes(): QuoteSnapshot { return this.quotes; }
-  getFills(): Fill[] { return this.fills; }
-  getVolume(): DailyVolume[] { return this.days.map((d) => ({ ...d, byVenue: { ...d.byVenue } })); }
 
-  // ── history: load + seed + resume (persist-forward indexer) ─────────────────
-  private async initHistory(): Promise<void> {
-    // 0. prune any venue that left the registry (non-destructive — every
-    //    remaining venue's history is kept, unlike a schema reset). Runs before
-    //    we load days so a removed venue's stale rows never reach the UI/totals.
-    // prune against the UNFILTERED registry: a VENUES=subset dev boot must not
-    // delete the filtered-out venues' history (their done-flags would survive
-    // and block any re-backfill — unrecoverable without a manual reset).
-    const pruned = this.store.reconcileVenues([...allVenueIds()]);
-    if (pruned.volume || pruned.fills) this.note('store.migrated', `pruned ${pruned.volume} volume row(s) + ${pruned.fills} fill(s) for removed venue(s)`);
-    // one-time honesty relabel: Metric/POE used to hardcode DIRECT with no
-    // attribution evidence — retained rows revert to UNKNOWN (new fills get
-    // real labels from the attributor; evidence-based venues are untouched).
-    if (this.store.getMeta('attribution_relabel') !== 'v1') {
-      const n = this.store.relabelCategory(['metric', 'poe'], 'DIRECT', 'UNKNOWN');
-      if (n > 0) this.note('store.migrated', `attribution: relabeled ${n} retained unevidenced DIRECT fill(s) to UNKNOWN`);
-      this.store.setMeta('attribution_relabel', 'v1');
-    }
-    // FastLane rows written as ROUTER before the MEV class existed: the
-    // auction handler sells priority execution (bid → shMonad), it routes
-    // nothing — the inner swap is searcher flow.
-    if (this.store.getMeta('mev_relabel') !== 'v1') {
-      const n = this.store.relabelCategoryByRouter('FastLane', 'ROUTER', 'MEV');
-      if (n > 0) this.note('store.migrated', `attribution: reclassified ${n} FastLane fill(s) ROUTER → MEV`);
-      this.store.setMeta('mev_relabel', 'v1');
-    }
-    // 1. authoritative persisted history
-    this.days = this.store.all();
-    // load recent fills for live serving; drop rows past the retention window
-    // (the persisted mid curve shares the fills' retention — it only exists to
-    // replay THEM on a markout-model bump).
-    this.store.pruneFills(Date.now() - config.fillsRetentionDays * 86_400_000);
-    this.store.pruneMids(Date.now() - config.fillsRetentionDays * 86_400_000);
-    this.fills = this.store.recentFills(400);
-    // seed the dedup guard with the persisted window so a gap-fill re-decode of
-    // already-counted fills won't re-count them.
-    for (const f of this.fills) this.countedIds.add(f.id);
-    // Resume markout aging across a restart (M1): a fill persisted with only its
-    // early horizons must go back on the pending queue if a later horizon is
-    // still in the future, or ageMarkouts would leave those cells null forever.
-    const bootMs = Date.now();
-    for (const f of this.fills) if (this.hasFutureMarkoutHorizon(f, bootMs)) this.pending.add(f);
+  private note(code: Parameters<NoteBuffer['note']>[0], msg: string, venue?: string): void { this.notes.note(code, msg, venue); }
+  private noteOnce(code: Parameters<NoteBuffer['note']>[0], msg: string, venue?: string): void { this.notes.noteOnce(code, msg, venue); }
+  private dropNote(code: Parameters<NoteBuffer['note']>[0], msg: string, venue?: string): void { this.notes.drop(code, msg, venue); }
 
-    // 2. per-adapter historical backfill (deep-history seed, e.g. a subgraph).
-    const today = utcDay();
-    let seeded = 0;
-    const seededFills: Fill[] = [];
-    for (const a of ADAPTERS) {
-      if (!a.backfill) continue;
-      const allowed = new Set(a.venues().map((v) => v.id)); // ids this adapter may emit
-      try {
-        const bf = await a.backfill(this.ctxFor(a), config.seedSinceUtc);
-        for (const bd of bf.days ?? []) {
-          if (bd.utcDay >= today) continue; // today is owned by live tailing
-          let row = this.days.find((d) => d.utcDay === bd.utcDay);
-          if (!row) { row = this.emptyDay(bd.utcDay, false); this.days.push(row); }
-          for (const [venueId, vd] of Object.entries(bd.byVenue)) {
-            if (!allowed.has(venueId)) { this.note('venue.foreign', `dropped backfill volume for foreign venue '${venueId}'`, this.vidOf(a)); continue; }
-            row.byVenue[venueId] = { usd: vd.usd, swaps: vd.swaps ?? 0 };
-          }
-          row.partial = false;
-          seeded++;
-        }
-        // historical fills → the DB, so the DB-backed leaderboard/tape queries
-        // (queryFills) actually see them (review #2). Their volume is carried by
-        // bf.days, so they are NOT ingested (no double-count), and their
-        // closed-day blocks sit before the live tail cursor (never re-decoded).
-        for (const f of bf.fills ?? []) {
-          if (!allowed.has(f.venueId)) { this.note('venue.foreign', `dropped backfill fill for foreign venue '${f.venueId}'`, this.vidOf(a)); continue; }
-          seededFills.push(f);
-        }
-      } catch (e) {
-        this.note('backfill.paused', `${a.venues()[0]?.name ?? 'venue'} backfill unavailable (${(e as Error).message}); history grows forward`, this.vidOf(a));
-      }
-    }
-    if (seededFills.length) {
-      // insert-if-absent: backfill() re-runs every boot, and an upsert would
-      // reset already-remarked markouts to the adapter's nulls — permanently
-      // (the remark cursor never revisits walked days).
-      this.store.insertFillsIfAbsent(seededFills);
-      // Backfill-fills markout contract (review #3): only a fill whose horizons are
-      // still in the FUTURE may be aged against the live mid. Historical closed-day
-      // fills (horizons elapsed) are NOT queued — their markouts stay as the adapter
-      // supplied them (typically null), so they're tape-visible but excluded from
-      // markout/leaderboard stats (never fabricated from a much-later mid).
-      for (const f of seededFills) if (this.hasFutureMarkoutHorizon(f, bootMs)) this.pending.add(f);
-    }
-    if (seeded) this.note('backfill.done', `seeded ${seeded} closed day-row(s) from adapter backfill; on-chain-only venues accumulate forward`);
-    this.days.sort((a, b) => (a.utcDay < b.utcDay ? -1 : 1));
-    this.today(); // ensure today's partial bucket, rolling any stale "today" closed
-    this.reconcileSwapCounts(); // derive per-venue swap counts from retained + backfilled fills
-    this.store.upsertMany(this.days);
-
-    // 3. resume point — same-day gap-fill, else start at tip
-    const head = await publicClient.getBlockNumber();
-    this.block = Number(head);
-    this.bootHead = head; // upper bound for the background backfill (tail owns > head)
-    const lpb = this.store.getMeta('lastProcessedBlock');
-    // gap-fill ANY bounded gap — including across UTC midnight: decoded fills
-    // carry real block timestamps and dayFor() buckets them onto the right
-    // (possibly just-closed) day; countedIds/fill-id dedup keeps it idempotent.
-    // The old same-day condition silently dropped the gap's fills on every
-    // midnight-crossing restart.
-    if (lpb && head - BigInt(lpb) <= BigInt(config.gapFillMaxBlocks)) {
-      this.lastBlock = BigInt(lpb);
-      this.note('tail.resume', `resuming: gap-filling ${head - BigInt(lpb)} block(s) since last run`);
-    } else {
-      this.lastBlock = head;
-      // two different events: a bounded gap was skipped (fills in it are lost
-      // for good, so it is a warning) versus a first boot with nothing to resume.
-      if (lpb) this.note('tail.gap.skipped', `gap exceeds ${config.gapFillMaxBlocks} blocks — resuming at tip (interim fills not decoded)`);
-      else this.note('tail.resume', 'cold start — today builds forward from now');
-    }
-  }
-
-  private persist(): void {
-    try {
-      // one transaction: volume + cursor + fills together, so a crash can never
-      // leave the volume ahead of the cursor and let a gap-fill re-count (H1).
-      // Each pass also samples every pair's CURRENT reference mid into
-      // mid_history (~PERSIST_MS cadence) — the curve a future markout-model
-      // bump can replay retained fills against instead of nulling them.
-      const now = Date.now();
-      const mids = PAIRS
-        .map((p) => ({ ts: now, market: p.symbol, mid: REFERENCES.midForPair(p.symbol) }))
-        .filter((m) => m.mid > 0);
-      this.store.persistSnapshot(
-        this.days,
-        { lastProcessedBlock: String(this.lastBlock), lastProcessedDay: utcDay() },
-        this.dirty.size ? [...this.dirty] : [],
-        mids,
-      );
-      this.dirty.clear();
-    } catch (e) {
-      // retained + retried next tick, but say so — a broken disk otherwise
-      // looks healthy while the cursor silently stops advancing.
-      this.noteOnce('store.persist.failed', `persist failed (${(e as Error).message}); retrying`);
-    }
-  }
-
-  /** A fresh zeroed daily bucket (venue slices fill in as fills land). */
-  private emptyDay(day: string, partial: boolean): DailyVolume {
-    return { utcDay: day, byVenue: {}, partial };
-  }
-
-  /**
-   * Notes are the service's dev-facing telemetry (server/src/notes.ts): the
-   * buffer sanitizes the message, stamps the timestamp and the code's level,
-   * and prints every note as it is raised. `code` classifies the event and
-   * `venue` scopes it, both known here at the call site.
-   */
-  private note(code: NoteCode, msg: string, venue?: string): void { this.notes.note(code, msg, venue); }
-  /** raise a note at most once — per-tick drop reasons must not spam state.notes. */
-  private noteOnce(code: NoteCode, msg: string, venue?: string): void { this.notes.noteOnce(code, msg, venue); }
-  /** retract a note that no longer describes reality (a recovered degradation). */
-  private dropNote(code: NoteCode, msg: string, venue?: string): void { this.notes.drop(code, msg, venue); }
-
-  /** keep only items whose venueId is one this adapter declared — a foreign id
-   *  (plugin bug) is dropped with a one-time note, never silently stored (review #3). */
-  private ownVenues<T extends { venueId: string }>(a: VenueAdapter, items: T[], kind: string): T[] {
+  /** keep only rows whose venueId is one this adapter declared. */
+  private ownVenues(a: VenueAdapter, rows: QuoteRow[]): QuoteRow[] {
     const allowed = new Set(a.venues().map((v) => v.id));
-    return items.filter((x) => {
-      if (allowed.has(x.venueId)) return true;
-      this.noteOnce('venue.foreign', `${a.venues()[0]?.name ?? 'adapter'} emitted a ${kind} for foreign venue '${x.venueId}' — dropped`, this.vidOf(a));
+    return rows.filter((r) => {
+      if (allowed.has(r.venueId)) return true;
+      this.noteOnce('venue.foreign', `${a.venues()[0]?.name ?? 'adapter'} emitted a quote for foreign venue '${r.venueId}' — dropped`, a.venues()[0]?.id);
       return false;
     });
   }
 
-  /**
-   * Derive per-venue swap counts from the retained fills — the authoritative
-   * per-fill record — so the protocol breakdown is accurate across the retention
-   * window immediately. Days with no retained fills (older than retention, or a
-   * subgraph-seeded day) keep swaps 0: we have their volume, not the count.
-   */
-  private reconcileSwapCounts(): void {
-    const byDay = new Map<string, Map<string, number>>();
-    for (const c of this.store.fillCountsByDayVenue()) {
-      let m = byDay.get(c.utcDay); if (!m) { m = new Map(); byDay.set(c.utcDay, m); }
-      m.set(c.venueId, c.swaps);
-    }
-    for (const d of this.days) {
-      const m = byDay.get(d.utcDay);
-      if (!m) continue;
-      for (const [venueId, swaps] of m) {
-        (d.byVenue[venueId] ??= { usd: 0, swaps: 0 }).swaps = swaps;
-      }
-    }
-  }
-
-  /**
-   * ONE-SHOT backfill reset (BACKFILL_RESET="metric[,poe]"): clear the listed
-   * venues' done-flag + cursor so their full history re-scans — used after
-   * switching to a better archive RPC to recover previously skipped holes.
-   * A marker meta remembers the applied VALUE, so redeploys/restarts don't
-   * re-trigger a multi-hour scan; change the value (e.g. "metric@2") to re-run.
-   */
-  private applyBackfillReset(): void {
-    const want = config.backfillReset.trim();
-    if (!want || this.store.getMeta('backfill_reset_applied') === want) return;
-    const vids = want.split(',').map((s) => s.trim().split('@')[0]).filter(Boolean);
-    for (const vid of vids) {
-      this.store.setMeta(`backfill_done_${vid}`, '');
-      this.store.setMeta(`backfill_cursor_${vid}`, '');
-    }
-    this.store.setMeta('backfill_reset_applied', want);
-    this.note('backfill.reset', `backfill reset applied (${want}) — re-scanning: ${vids.join(', ')}`);
-  }
-
-  // ── background on-chain backfill ─────────────────────────────────────────────
-  /**
-   * Seed deep daily-volume history for adapters that declared `backfillFromUtc`
-   * but have no keyless subgraph — by replaying their Swap logs on-chain. Runs
-   * OFF the boot path (never blocks the dashboard or the live tail): chunked +
-   * paced under the RPC's limits, resumable across restarts, and self-healing
-   * (retried each boot and on the rediscovery tick until `backfill_done_<venue>` is set).
-   */
-  private async backfillOnchain(): Promise<void> {
-    this.applyBackfillReset();
-    for (const a of ADAPTERS) {
-      const sinceUtc = a.backfillFromUtc;
-      const vid = a.venues()[0]?.id ?? '';
-      const name = a.venues()[0]?.name ?? vid;
-      if (!sinceUtc || !vid || this.store.getMeta(`backfill_done_${vid}`) === '1') continue;
-      const seed = seedSources(a);
-      // 'skip' (can't land fills by design) is done forever; 'defer' (pools
-      // quarantined/undiscovered right now) must NOT be — the done-flag would
-      // silently drop the venue's lifetime history (issue: seed vs quarantine).
-      if (seed.action === 'skip') { this.store.setMeta(`backfill_done_${vid}`, '1'); continue; }
-      if (seed.action === 'defer') { this.noteOnce('backfill.deferred', `${name} backfill deferred — ${seed.reason}`, vid); continue; }
-      try { await this.backfillAdapter(a, vid, name, sinceUtc, seed.fills); }
-      catch (e) { this.noteOnce('backfill.paused', `${name} backfill paused (${(e as Error).message}); retried automatically`, vid); }
-    }
-  }
-
-  private async backfillAdapter(a: VenueAdapter, vid: string, name: string, sinceUtc: string, sources: LogSource[]): Promise<void> {
-    const end = this.bootHead;
-    if (end <= 0n) return;
-    const startSec = Math.floor(Date.parse(`${sinceUtc}T00:00:00Z`) / 1000);
-    if (!Number.isFinite(startSec)) { this.noteOnce('backfill.config.invalid', `${name} backfill: invalid backfillFromUtc '${sinceUtc}'`, vid); return; }
-
-    // Resume from a DAY-ALIGNED block: re-scan the in-progress day from its start
-    // so mergeBackfill's SET-per-day stays idempotent (earlier days already done).
-    let from = await blockAtOrAfter(startSec, end);
-    const cur = this.store.getMeta(`backfill_cursor_${vid}`);
-    if (cur) {
-      const cb = BigInt(cur);
-      if (cb > from && cb <= end + 1n) {
-        try {
-          const b = await publicClient.getBlock({ blockNumber: cb > end ? end : cb });
-          const daySec = Math.floor(Date.parse(`${utcDay(Number(b.timestamp) * 1000)}T00:00:00Z`) / 1000);
-          from = await blockAtOrAfter(daySec, end);
-        } catch { /* fall back to the full-range start */ }
-      }
-    }
-    if (from > end) { this.store.setMeta(`backfill_done_${vid}`, '1'); return; }
-
-    const today = utcDay();
-    const acc = new Map<string, { usd: number; swaps: number }>(); // closed utcDay -> totals
-    let chunk = BigInt(config.backfillChunk);
-    const floor = BigInt(config.getLogsChunk);
-    let cursor = from;
-    let sinceMerge = 0;
-    // RPC archive holes: some providers permanently fail getLogs for specific
-    // historical ranges ("error getting block header from triedb and archive").
-    // Retrying across boots can never fix those — the backfill would stall at the
-    // same block forever (observed live on Metric ~block 73.05M). After retries
-    // exhaust at the floor chunk size we SKIP the range and say so loudly. Holes
-    // can span MILLIONS of blocks, so while consecutive chunks keep failing the
-    // skip stride DOUBLES (floor → ~a day per hop, retries drop to 1): the hole's
-    // far edge is found in O(log) hops instead of hours of 90-block skips. Cost:
-    // the last hop can overshoot past the hole's end by up to one stride — those
-    // blocks are counted in `skipped` (loud), never silently.
-    let skipped = 0n;
-    let holeRun = 0;
-    let skipStride = floor;
-    const MAX_STRIDE = 216_000n; // ≈ one UTC day of Monad blocks (~0.4s/block)
-    const maxChunk = BigInt(config.backfillChunk);
-    this.noteOnce('backfill.start', `${name}: on-chain backfill ${sinceUtc} — blocks ${from}→${end}`, vid);
-
-    /** one getLogs across every fill source over [cursor, t]; throws on failure. */
-    const fetchRange = (t: bigint) => Promise.all(sources.map((s) =>
-      publicClient.getLogs({ address: s.address as any, fromBlock: cursor, toBlock: t, events: s.events as any } as any) as Promise<any[]>));
-
-    while (cursor <= end) {
-      if (await holdWhileDegraded()) this.noteOnce('backfill.held', `${name} backfill held while on backup RPC — resumed on primary`, vid);
-      // ── in-hole mode: probe a floor-sized slice at the cursor. Readable → the
-      // hole is over (fall through and INGEST that probe normally). Unreadable →
-      // skip a stride and double it (capped), so a multi-million-block hole is
-      // crossed in O(log) hops.
-      let to = cursor + chunk - 1n > end ? end : cursor + chunk - 1n;
-      let batches: any[][] | null = null;
-      if (holeRun > 0) {
-        const probeTo = cursor + floor - 1n > end ? end : cursor + floor - 1n;
-        try {
-          batches = await fetchRange(probeTo);
-          to = probeTo;                      // ingest exactly the probe slice
-          holeRun = 0; skipStride = floor;   // hole ended — back to normal scanning
-        } catch {
-          const strideTo = cursor + skipStride - 1n > end ? end : cursor + skipStride - 1n;
-          skipped += strideTo - cursor + 1n;
-          holeRun++;
-          skipStride = skipStride * 2n > MAX_STRIDE ? MAX_STRIDE : skipStride * 2n;
-          cursor = strideTo + 1n;
-          await sleep(config.backfillPaceMs);
-          continue;
-        }
-      } else {
-        // ── normal mode: shrink the span on a range error, back off on a
-        // transient error, and enter hole mode when the floor chunk still fails.
-        let tries = 0;
-        while (batches === null) {
-          try {
-            batches = await fetchRange(to);
-            if (chunk < maxChunk) { chunk = chunk * 2n > maxChunk ? maxChunk : chunk * 2n; } // recover after shrinks
-          } catch {
-            if (chunk > floor) { chunk = chunk / 2n > floor ? chunk / 2n : floor; break; } // too wide → shrink, retry cursor
-            if (++tries <= 5) { await sleep(config.backfillPaceMs * 25 * tries); continue; } // transient → back off
-            // permanently unreadable at floor granularity → enter hole mode.
-            skipped += to - cursor + 1n;
-            holeRun = 1;
-            skipStride = floor * 2n;
-            this.noteOnce('backfill.range.skipped', `${name} backfill: RPC archive could not serve blocks near ${cursor} — skipping unreadable range(s); affected day(s) may undercount`, vid);
-            cursor = to + 1n;
-            break;
-          }
-        }
-        if (batches === null) continue; // shrank or entered hole mode — loop from the adjusted cursor
-      }
-
-      const all = batches.flat();
-      if (all.length) {
-        // ONE timestamp per chunk is enough for DAILY bucketing (a chunk spans
-        // ≤ chunk blocks ≈ a few minutes) and keeps a high-volume venue's full
-        // backfill to ~1 getBlock/chunk instead of one per fill. Anchor on any log
-        // block that resolves (retry + try siblings) so a flaky/missing getBlock —
-        // a range-cap RPC can return a log for a block it momentarily 404s — never
-        // aborts a multi-million-block backfill.
-        let anchorMs = NaN;
-        for (const bn of new Set<bigint>(all.map((l) => l.blockNumber as bigint))) {
-          for (let i = 0; i < 3 && !Number.isFinite(anchorMs); i++) {
-            try { anchorMs = Number((await publicClient.getBlock({ blockNumber: bn })).timestamp) * 1000; }
-            catch { await sleep(config.backfillPaceMs * 5 * (i + 1)); }
-          }
-          if (Number.isFinite(anchorMs)) break;
-        }
-        if (Number.isFinite(anchorMs)) {
-          const tsOf = () => anchorMs; // chunk-level ts — daily bucketing only
-          const bundle: LogBundle = {};
-          sources.forEach((s, i) => { bundle[s.key] = batches![i]; });
-          const fills = this.ownVenues(a, await a.decode(this.ctxFor(a), bundle, tsOf, new Set()), 'backfill fill');
-          for (const f of fills) {
-            const day = utcDay(f.ts);
-            if (day >= today) continue; // today is owned by the live tail — no overlap
-            const e = acc.get(day) ?? { usd: 0, swaps: 0 };
-            e.usd += f.usd; e.swaps += 1; acc.set(day, e);
-          }
-        } else {
-          this.noteOnce('backfill.range.skipped', `${name} backfill: block timestamps unresolved near ${cursor} — chunk skipped`, vid);
-        }
-      }
-
-      cursor = to + 1n;
-      if (++sinceMerge >= config.backfillMergeEvery || cursor > end) {
-        this.mergeBackfill(vid, acc);
-        this.store.setMeta(`backfill_cursor_${vid}`, String(cursor));
-        this.store.upsertMany(this.days);
-        sinceMerge = 0;
-      }
-      await sleep(config.backfillPaceMs);
-    }
-
-    this.mergeBackfill(vid, acc);
-    this.store.setMeta(`backfill_cursor_${vid}`, String(end + 1n));
-    // done even when ranges were skipped — re-running every boot can't fix an RPC
-    // archive hole. To re-attempt after the provider repairs it: delete the
-    // 'backfill_done_<venue>' + 'backfill_cursor_<venue>' meta rows (the SET-per-day
-    // merge makes a full re-run idempotent).
-    this.store.setMeta(`backfill_done_${vid}`, '1');
-    this.store.upsertMany(this.days);
-    this.note('backfill.done', `${name}: backfill complete — ${acc.size} day(s) seeded` +
-      (skipped > 0n ? ` (${skipped} block(s) unreadable on the RPC archive and skipped — those windows may undercount)` : ''), vid);
-    this.emitMsg({ ch: 'volume', data: this.cloneDay(this.today()) }); // nudge connected clients
-  }
-
-  /** Merge accumulated backfill totals into this.days, SET per (day, venue):
-   *  backfill is authoritative for a CLOSED day it fully scanned, and the live
-   *  tail only ever writes today+, so a SET can never double-count. */
-  private mergeBackfill(vid: string, acc: Map<string, { usd: number; swaps: number }>): void {
-    for (const [day, tot] of acc) {
-      let d = this.days.find((x) => x.utcDay === day);
-      if (!d) { d = this.emptyDay(day, false); this.days.push(d); }
-      d.byVenue[vid] = { usd: tot.usd, swaps: tot.swaps };
-    }
-    this.days.sort((a, b) => (a.utcDay < b.utcDay ? -1 : 1));
-  }
-
-  // ── onboarding markout backfill (last ~30d per venue) ────────────────────────
-  /**
-   * When a venue is onboarded (no `mkfill_done_<vid>` marker), give it the
-   * leaderboard window it's missing: scan its last MARKOUT_BACKFILL_DAYS of
-   * fills on-chain with REAL block timestamps, persist them (insert-if-absent —
-   * never clobbering a live-marked fill), then mark every still-unmarked fill
-   * against the exchanges' ARCHIVED prices (server/src/history/cex.ts). Bounded
-   * to the UI's widest window on purpose — the display never goes deeper.
-   * Every stage is resumable (cursor metas); the remark also re-runs cheaply on
-   * later boots so days deferred on an unpublished archive (the current month's
-   * Bybit dump) self-heal once it publishes.
-   */
-  private async markoutOnboarding(): Promise<void> {
-    if (this.remarkRunning) return;
-    this.remarkRunning = true;
-    try { await this.markoutOnboardingInner(); }
-    finally { this.remarkRunning = false; }
-  }
-
-  /** Timer-driven retry of DEFERRED markout backfills (e.g. a month's Bybit
-   *  dump that wasn't published yet): re-walk each venue's remark cursors.
-   *  No-op while the boot chain still owns the stage, and cheap when there is
-   *  nothing markable (SQL candidates + a HEAD probe per missing month). */
-  private async remarkSweep(): Promise<void> {
-    if (this.remarkRunning) return;
-    this.remarkRunning = true;
-    try {
-      for (const a of ADAPTERS) {
-        const vid = a.venues()[0]?.id ?? '';
-        if (!vid || this.store.getMeta(`mkfill_done_${vid}`) !== '1') continue; // boot chain owns pre-scan venues
-        await this.remarkVenue(vid, a.venues()[0]?.name ?? vid);
-      }
-    } catch (e) {
-      this.noteOnce('markout.paused', `markout retry sweep failed: ${(e as Error).message}; retried on the next sweep`);
-    } finally {
-      this.remarkRunning = false;
-    }
-  }
-
-  private async markoutOnboardingInner(): Promise<void> {
-    for (const a of ADAPTERS) {
-      const vid = a.venues()[0]?.id ?? '';
-      const name = a.venues()[0]?.name ?? vid;
-      if (!vid) continue;
-      // ALL sources (fills + state + attribution), unlike the volume backfill:
-      // these rows are user-visible in the tape/leaderboard, so decode needs its
-      // state (e.g. Clober book Opens) and router attribution to label them.
-      const seed = seedSources(a);
-      if (seed.action === 'skip') { this.store.setMeta(`mkfill_done_${vid}`, '1'); continue; }
-      if (seed.action === 'defer') { this.noteOnce('markout.deferred', `${name} markout onboarding deferred — ${seed.reason}`, vid); continue; }
-      try {
-        if (this.store.getMeta(`mkfill_done_${vid}`) !== '1') await this.backfillRecentFills(a, vid, name, seed.all);
-        await this.remarkVenue(vid, name);
-      } catch (e) {
-        this.noteOnce('markout.paused', `${name} markout onboarding paused (${(e as Error).message}); retried automatically`, vid);
-      }
-    }
-  }
-
-  /** Scan the venue's recent fills on-chain (day-aligned window, real block
-   *  timestamps) and persist them. Volume buckets are NOT touched — closed-day
-   *  volume is owned by the venue's volume backfill / subgraph seed, and the
-   *  deterministic fill ids make this idempotent against both. */
-  private async backfillRecentFills(a: VenueAdapter, vid: string, name: string, sources: LogSource[]): Promise<void> {
-    const end = this.bootHead;
-    if (end <= 0n) return;
-    // Day-ALIGNED window start so every scanned day is complete — a partial
-    // oldest day would later reconcile an undercounted swap count onto a day the
-    // volume backfill counted fully.
-    let sinceDay = utcDay(Date.now() - config.markoutBackfillDays * 86_400_000);
-    if (a.backfillFromUtc && a.backfillFromUtc > sinceDay) sinceDay = a.backfillFromUtc; // venue younger than the window
-    const startSec = Math.floor(Date.parse(`${sinceDay}T00:00:00Z`) / 1000);
-    let from = await blockAtOrAfter(startSec, end);
-    const cur = this.store.getMeta(`mkfill_cursor_${vid}`);
-    if (cur) {
-      const cb = BigInt(cur);
-      if (cb > from && cb <= end + 1n) from = cb; // resume (fills are id-deduped, no day alignment needed)
-    }
-    if (from > end) { this.store.setMeta(`mkfill_done_${vid}`, '1'); return; }
-
-    const today = utcDay();
-    let chunk = BigInt(config.backfillChunk);
-    const floor = BigInt(config.getLogsChunk);
-    const maxChunk = BigInt(config.backfillChunk);
-    let cursor = from;
-    let sinceFlush = 0;
-    let persisted = 0;
-    let tsFails = 0; // consecutive timestamp-resolution failures at the SAME cursor
-    const batch: Fill[] = [];
-    this.noteOnce('markout.scan.start', `${name}: onboarding fill scan ${sinceDay} — blocks ${from}→${end}`, vid);
-
-    const fetchAll = (t: bigint) => Promise.all(sources.map((s) =>
-      publicClient.getLogs({ address: s.address as any, fromBlock: cursor, toBlock: t, events: s.events as any } as any) as Promise<any[]>));
-
-    while (cursor <= end) {
-      if (await holdWhileDegraded()) this.noteOnce('markout.scan.held', `${name} onboarding scan held while on backup RPC — resumed on primary`, vid);
-      const to = cursor + chunk - 1n > end ? end : cursor + chunk - 1n;
-      let batches: any[][] | null = null;
-      let tries = 0;
-      while (batches === null) {
-        try {
-          batches = await fetchAll(to);
-          if (chunk < maxChunk) chunk = chunk * 2n > maxChunk ? maxChunk : chunk * 2n; // recover after shrinks
-        } catch {
-          if (chunk > floor) { chunk = chunk / 2n > floor ? chunk / 2n : floor; break; } // too wide → shrink, retry cursor
-          if (++tries <= 5) { await sleep(config.backfillPaceMs * 25 * tries); continue; } // transient → back off
-          // A recent range should never be an archive hole; if the RPC still
-          // can't serve it, skip ONE floor chunk loudly rather than stalling.
-          this.noteOnce('markout.range.skipped', `${name} onboarding: RPC could not serve blocks near ${cursor} — a small range was skipped`, vid);
-          cursor = to + 1n;
-          break;
-        }
-      }
-      if (batches === null) continue; // shrank or skipped — loop from the adjusted cursor
-
-      const all = batches.flat();
-      if (all.length) {
-        // REAL per-block timestamps (batched + paced): markouts are a seconds-
-        // scale join, so the chunk-anchor shortcut the volume backfill uses
-        // would smear fills by minutes.
-        const blockTs = new Map<string, number>();
-        const blocks = [...new Set<bigint>(all.map((l) => l.blockNumber as bigint))];
-        const POOL = 15;
-        let tsFailed = false;
-        for (let i = 0; i < blocks.length && !tsFailed; i += POOL) {
-          await Promise.all(blocks.slice(i, i + POOL).map(async (bn) => {
-            for (let r = 0; r < 3; r++) {
-              try {
-                blockTs.set(String(bn), Number((await publicClient.getBlock({ blockNumber: bn })).timestamp) * 1000);
-                return;
-              } catch { await sleep(config.backfillPaceMs * 5 * (r + 1)); }
-            }
-            tsFailed = true;
-          }));
-          await sleep(config.backfillPaceMs);
-        }
-        // bounded retry: a permanently unresolvable block must not loop forever —
-        // after 3 attempts skip the chunk (its fills stay un-backfilled, loudly).
-        if (tsFailed) {
-          if (++tsFails < 3) { await sleep(config.backfillPaceMs * 25 * tsFails); continue; }
-          this.noteOnce('markout.range.skipped', `${name} onboarding: block timestamps unresolved near ${cursor} — chunk skipped`, vid);
-          tsFails = 0;
-          cursor = to + 1n;
-          continue;
-        }
-        tsFails = 0;
-        const tsOf = (bn: bigint) => {
-          const ts = blockTs.get(String(bn));
-          if (ts == null) throw new Error(`missing block timestamp for ${bn}`);
-          return ts;
-        };
-        const bundle: LogBundle = {};
-        sources.forEach((s, i) => { bundle[s.key] = batches![i]; });
-        const fills = this.ownVenues(a, await a.decode(this.ctxFor(a), bundle, tsOf, new Set()), 'onboarding fill');
-        // today is owned by the live tail (its volume/markouts accrue there).
-        for (const f of fills) if (utcDay(f.ts) < today) batch.push(f);
-      }
-
-      cursor = to + 1n;
-      if (++sinceFlush >= config.backfillMergeEvery || cursor > end) {
-        persisted += this.store.insertFillsIfAbsent(batch);
-        batch.length = 0;
-        this.store.setMeta(`mkfill_cursor_${vid}`, String(cursor));
-        sinceFlush = 0;
-      }
-      await sleep(config.backfillPaceMs);
-    }
-
-    this.store.setMeta(`mkfill_done_${vid}`, '1');
-    this.note('markout.scan.done', `${name}: onboarding fill scan complete — ${persisted} historical fill(s) persisted`, vid);
-  }
-
-  /** Mark this venue's still-unmarked persisted fills against archived CEX
-   *  prices, per market, walking closed days forward (resumable cursor). */
-  private async remarkVenue(vid: string, name: string): Promise<void> {
-    // NOW-relative (not boot-relative): the retry timer runs for the process
-    // lifetime, and each sweep may mark newly-closed days. The live aging path
-    // owns the most recent window either way.
-    const cutoff = Date.now() - 2 * 3_600_000;
-    for (const market of this.store.remarkCandidateMarkets(vid, cutoff)) {
-      // per-market isolation: one market's archive failure (e.g. a geo-blocked
-      // endpoint) must not skip the venue's OTHER markets — observed in prod
-      // when a MON cross-leg 403 paused the whole venue's remark stage.
-      try { await this.remarkVenueMarket(vid, name, market, cutoff); }
-      catch (e) { this.noteOnce('markout.paused', `${name} ${market}: markout backfill paused (${(e as Error).message}); resumes next boot`, vid); }
-    }
-  }
-
-  private async remarkVenueMarket(vid: string, name: string, market: string, cutoff: number): Promise<void> {
-    if (!pairOf(market)) return; // unregistered market — never marked (defense in depth)
-    const metaKey = `mkhist_cursor_${vid}_${market}`;
-    const first = this.store.earliestRemarkCandidate(vid, market, cutoff);
-    if (first == null) return;
-    let day = utcDay(first);
-    const cur = this.store.getMeta(metaKey);
-    // resume from the cursor: candidates BEFORE it were walked already and stayed
-    // null (permanent mid gaps) — re-fetching their archives every boot would
-    // loop forever for nothing.
-    if (cur && cur > day) day = cur;
-    const lastDay = utcDay(cutoff - 86_400_000); // only fully-closed days
-    let marked = 0;
-    while (day <= lastDay) {
-      const dayStart = Date.parse(`${day}T00:00:00Z`);
-      const dayEnd = dayStart + 86_400_000;
-      const fills = this.store.fillsForRemark(vid, market, dayStart, dayEnd);
-      if (fills.length) {
-        // pair-terms mid series covering the day + the horizons past midnight.
-        const series = await pairMidSeries(market, dayStart, dayEnd + 120_000);
-        // deferral is a BREAK, not a return: the days already marked this walk
-        // must still get their summary note + cache invalidation below.
-        if (!series) { this.noteOnce('markout.archive.pending', `${name} ${market}: CEX price archive for ${day} not published yet — markouts resume later`, vid); break; }
-        const updates = fills.map((f) => {
-          const ss = f.side === 'buy' ? 1 : -1;
-          const marks = MARKOUT_HORIZONS.map((h) => {
-            const mid = series.at(f.ts + h * 1000);
-            return mid == null || mid <= 0 || f.execPx <= 0 ? null : ss * (mid / f.execPx - 1) * 1e4;
-          });
-          return { id: f.id, markoutsBps: marks };
-        });
-        this.store.applyRemarks(updates);
-        // count only fills that got ≥1 markout — an all-null result (mid gaps)
-        // is honest but isn't "computed".
-        marked += updates.filter((u) => u.markoutsBps.some((m) => m != null)).length;
-      }
-      this.store.setMeta(metaKey, day);
-      day = utcDay(dayStart + 86_400_000 + 1);
-      await sleep(config.backfillPaceMs);
-    }
-    if (marked) {
-      this.note('markout.remark.done', `${name} ${market}: markouts backfilled for ${marked} fill(s)`, vid);
-      this.lbCache.clear(); // fresh aggregates on the next /api/leaderboard hit
-    }
-  }
-
-  /** Aggregated leaderboard over the FULL window, from SQLite (no fetch cap).
-   *  TTL-cached per window so polling clients share one computation, and
-   *  inflight-deduped so concurrent cold hits can't stack N computes. The pass
-   *  itself yields to the event loop (computeLeaderboard) — only the SQL scan
-   *  is a synchronous slice. */
-  private lbCache = new Map<number, { at: number; res: LeaderboardResponse }>();
-  private lbInflight = new Map<number, Promise<LeaderboardResponse>>();
-  leaderboard(days: number): Promise<LeaderboardResponse> {
-    const ttl = days <= 1 ? 15_000 : days <= 7 ? 120_000 : 600_000;
-    const now = Date.now();
-    const hit = this.lbCache.get(days);
-    if (hit && now - hit.at < ttl) return Promise.resolve(hit.res);
-    const inflight = this.lbInflight.get(days);
-    if (inflight) return inflight;
-    const p = (async () => {
-      // keyset pages (never the whole window — a 30d materialization OOM'd the
-      // 512MB box), upper bound pinned to the request time so BOTH passes see
-      // the same snapshot while live fills keep landing.
-      const since = now - days * 86_400_000;
-      const makePass = () => {
-        let afterTs = -1;
-        let afterId = '';
-        return () => {
-          const page = this.store.lbFillsChunk(since, afterTs, afterId, 25_000, now);
-          if (page.length) { const last = page[page.length - 1]; afterTs = last.ts; afterId = last.id; }
-          return page;
-        };
-      };
-      const res = await computeLeaderboard(makePass, days, now, (ids) => this.store.fillsByIds(ids));
-      this.lbCache.set(days, { at: now, res });
-      return res;
-    })().finally(() => this.lbInflight.delete(days));
-    this.lbInflight.set(days, p);
-    return p;
-  }
-
-  /** Historical fills from the DB (the leaderboard/markouts query real windows). */
-  queryFills(opts: { sinceMs?: number; limit?: number }): Fill[] {
-    const sinceMs = typeof opts.sinceMs === 'number' && Number.isFinite(opts.sinceMs) && opts.sinceMs > 0 ? opts.sinceMs : 0;
-    const rawLimit = typeof opts.limit === 'number' && Number.isFinite(opts.limit) && opts.limit > 0 ? opts.limit : 1000;
-    return this.store.fillsSince(sinceMs, Math.min(Math.floor(rawLimit), 50_000));
-  }
-
-  // ── poll loop ───────────────────────────────────────────────────────────────
-  /** one self-scheduling pass of either loop; a pass can never overlap itself
-   *  (the next run is only armed after the previous completes). */
-  private scheduleLoop(kind: 'quote' | 'tail', delay?: number): void {
-    if (this.loopsStopped) return;
-    const interval = kind === 'quote' ? config.quoteIntervalMs : config.tailIntervalMs;
-    const timer = setTimeout(async () => {
+  // ── poll loop ─────────────────────────────────────────────────────────────
+  /** one self-scheduling pass; a pass can never overlap itself. Cadence is
+   *  max(interval, pass duration) — never rounded up to interval multiples. */
+  private scheduleLoop(delay?: number): void {
+    if (this.loopStopped) return;
+    this.quoteTimer = setTimeout(async () => {
       const t0 = Date.now();
-      if (kind === 'quote') {
-        try { await this.poll(); } catch { /* keep ticking */ }
-        this.ageMarkouts();
-      } else {
-        try { await this.tailFills(); } catch (e) { this.noteOnce('tail.failed', `tail failed — holding cursor, retrying: ${(e as Error).message}`); }
-        this.emitMsg({ ch: 'volume', data: this.cloneDay(this.today()) });
-      }
-      this.scheduleLoop(kind, Math.max(0, interval - (Date.now() - t0)));
-    }, delay ?? interval);
-    if (kind === 'quote') this.quoteTimer = timer; else this.tailTimer = timer;
+      try { await this.poll(); } catch { /* keep ticking */ }
+      this.scheduleLoop(Math.max(0, config.quoteIntervalMs - (Date.now() - t0)));
+    }, delay ?? config.quoteIntervalMs);
   }
 
   private async poll(): Promise<void> {
     const now = Date.now();
-    const monUsd = REFERENCES.assetUsd('MON');
-    // Surface a starving reference feed LOUDLY (state.notes): with no base mid
-    // there are no reference rows, no venue bps anchors and no markouts for that
-    // asset's pairs — they silently vanish from the UI otherwise (this is exactly
-    // how the geo-blocked Binance feed on Render hid BTC/ETH; feeds swallow their
-    // own connection errors, so the mid is the observable signal). Grace period
-    // covers the normal cold-start warmup.
+    // Surface a starving reference feed LOUDLY: with no base mid there are no
+    // reference rows and no venue bps anchors for that asset's pairs — they
+    // silently vanish from the UI otherwise. Grace period covers cold start.
     if (now - this.bootMs > 60_000) {
       checkReferenceStarvation(Object.values(ASSETS), (k) => REFERENCES.assetUsd(k), this.starvedSince, now, {
         warn: (m) => this.noteOnce('reference.starved', m),
@@ -1035,266 +231,47 @@ export class LiveDataSource extends BaseSource {
         announce: (m) => this.note('reference.recovered', m),
       });
     }
-    // record each PAIR's CEX mid history in its own terms (the markout anchors).
-    for (const pair of PAIRS) {
-      const mid = REFERENCES.midForPair(pair.symbol);
-      if (mid <= 0) continue;
-      const h = this.midHist.get(pair.symbol) ?? [];
-      h.push({ t: now, mid });
-      if (h.length > 400) h.shift();
-      this.midHist.set(pair.symbol, h);
-    }
 
-    // head rides the SAME batched round as the adapters' first reads — a
-    // dedicated await here paid one extra network round-trip per tick.
-    const [head, venueRowsNested] = await Promise.all([
-      publicClient.getBlockNumber(),
-      Promise.all(ADAPTERS.map(async (a) => {
-        if (!a.quote) return [] as QuoteRow[];
-        // a THROWN quote is a degradation like any other — swallowing it left
-        // the venue's disappearance with no explanation anywhere.
+    const adapters = this.pollableAdapters();
+    // per-chain head + every adapter's quote, all concurrently. A thrown quote
+    // is a degradation like any other — swallowed with a note, never fatal.
+    const [heads, venueRowsNested] = await Promise.all([
+      Promise.all(this.liveChains.map(async (c) => {
+        try { return { id: c.id, block: Number(await c.client.getBlockNumber()) }; }
+        catch { return { id: c.id, block: this.blockByChain.get(c.id) ?? 0 }; }
+      })),
+      Promise.all(adapters.map(async (a) => {
         const rows = await a.quote(this.ctxFor(a), config.sizesUsd).catch((e) => {
-          // a rejection is not necessarily an Error — a bare string or an
-          // Error with an empty message would otherwise note "quote failed:
-          // undefined", which is worse than useless to whoever reads it.
           const why = (e instanceof Error && e.message) || String(e ?? '') || 'no reason given';
-          this.noteOnce('venue.quote.unavailable', `${a.venues()[0]?.name ?? 'venue'} quote failed: ${why}`, this.vidOf(a));
+          this.noteOnce('venue.quote.unavailable', `${a.venues()[0]?.name ?? 'venue'} quote failed: ${why}`, a.venues()[0]?.id);
           return [] as QuoteRow[];
         });
-        return this.ownVenues(a, rows, 'quote'); // drop rows for ids the adapter didn't declare
+        return this.ownVenues(a, rows);
       })),
     ]);
-    this.block = Number(head);
+    for (const h of heads) this.blockByChain.set(h.id, h.block);
     const venueRows = venueRowsNested.flat();
-    // A venue that stopped quoting vanishes from the grid silently otherwise
-    // (checkQuoteOutage). Skipped during boot warmup — references start cold,
-    // so EVERY venue is legitimately empty for the first cycles — and while the
-    // RPC is degraded, when everything is empty and the rpc.* note says why.
-    if (now - this.bootMs > 60_000 && !rpcStatus().degraded) {
+
+    // A venue that stopped quoting vanishes from the grid silently otherwise.
+    // Skipped during boot warmup (references start cold) and while a chain's
+    // RPC is degraded (everything on it is empty and the rpc.* note says why).
+    if (now - this.bootMs > 60_000) {
+      const degraded = new Set(this.liveChains.filter((c) => c.rpcStatus().degraded || c.rpcStatus().down).map((c) => c.id));
       const counts = new Map<string, number>();
       for (const r of venueRows) counts.set(r.venueId, (counts.get(r.venueId) ?? 0) + 1);
-      const quoting = ADAPTERS.filter((a) => a.quote).map((a) => a.venues()[0]).filter(Boolean);
+      const quoting = adapters.filter((a) => !degraded.has(a.chain)).map((a) => a.venues()[0]).filter(Boolean);
       checkQuoteOutage(quoting, (id) => counts.get(id) ?? 0, this.quoteEmptyRuns, this.quoteDark, {
         warn: (id, m) => this.noteOnce('venue.quote.unavailable', m, id),
         announce: (id, m) => this.note('venue.quote.recovered', m, id),
         explained: (id) => this.notes.holds('venue.quote.unavailable', id),
       });
     }
-    // benchmark rows for every pair, each routed to + tagged with its CEX (Bybit/Binance).
+
+    // benchmark rows for every pair, tagged with the CEX venue.
     const refRows = REFERENCES.quote(config.sizesUsd);
-    annotateCex(venueRows, refRows); // docs/architecture.md: fill stream — matched per market, so each venue row hits its pair's CEX
-    this.quotes = { block: this.block, monUsd, ts: now, rows: [...venueRows, ...refRows] };
+    annotateCex(venueRows, refRows); // each venue row gets its pair's CEX realized columns
+    this.quotes = { ts: now, rows: [...venueRows, ...refRows] };
     this.emitMsg({ ch: 'state', data: this.getState() });
     this.emitMsg({ ch: 'quotes', data: this.quotes });
-  }
-
-  // ── fills ───────────────────────────────────────────────────────────────────
-  private async tailFills(): Promise<void> {
-    // Defer the tail until at least one CEX reference is warm so markout anchors are
-    // sound; lastBlock is not advanced, so the range is re-decoded once warm (audit C3).
-    if (!Object.keys(ASSETS).some((k) => REFERENCES.assetUsd(k) > 0)) return;
-    // finality margin: Monad logs/receipts can mutate for ~2 blocks (~800ms).
-    // A speculative log that mutates away after ingest would be PERMANENT
-    // phantom volume — there is no un-count path. Same margin as the gas tracker.
-    const head = (await publicClient.getBlockNumber()) - 5n;
-    if (head <= this.lastBlock) return;
-    const from = this.lastBlock + 1n;
-
-    // Fetch every adapter's declared log sources into a per-adapter bundle. Track
-    // whether any REQUIRED (fill-producing) source failed: if so we must NOT
-    // advance the cursor, or a transient RPC error would look like "no logs" and
-    // silently lose those fills forever (review #1). Only attribution sources
-    // are tolerated on failure; state/discovery sources are cursor-critical.
-    let requiredFailed = false;
-    const perAdapter = await Promise.all(ADAPTERS.map(async (a) => {
-      const bundle: LogBundle = {};
-      const all: any[] = [];
-      const failed = new Set<string>(); // source keys whose fetch failed (surfaced to decode)
-      await Promise.all(a.logSources().map(async (s) => {
-        try {
-          const logs = (await getLogsChunked({ address: s.address, fromBlock: from, toBlock: head, events: s.events as any })) as any[];
-          bundle[s.key] = logs;
-          all.push(...logs);
-        } catch {
-          bundle[s.key] = [];
-          failed.add(s.key);
-          // 'fills' + 'state' sources hold the cursor; only 'attribution' is tolerated.
-          if (s.kind !== 'attribution') {
-            requiredFailed = true;
-            this.noteOnce('venue.source.failed', `${a.venues()[0]?.name ?? 'venue'} log source '${s.key}' failed — holding cursor, retrying`, this.vidOf(a));
-          }
-        }
-      }));
-      return { a, bundle, all, failed };
-    }));
-
-    // ATOMIC (review #1): if any required (fills/state) source failed, skip the
-    // ENTIRE cycle — do NOT resolve timestamps, decode, mutate adapter state,
-    // ingest, emit, or advance the cursor. The identical range is re-tailed next
-    // cycle once every required source is back, so a fill is never partially
-    // decoded, and dedupe (countedIds) is not relied on across a held range.
-    if (requiredFailed) return;
-
-    // resolve block timestamps once for every block that carries a log (audit B2).
-    const blocks = new Set<bigint>();
-    for (const { all } of perAdapter) for (const l of all) blocks.add(l.blockNumber);
-    let blockTs: Map<string, number>;
-    try {
-      blockTs = await this.blockTimes(blocks);
-    } catch (e) {
-      this.noteOnce('tail.timestamps.failed', `block timestamp lookup failed — holding cursor, retrying: ${(e as Error).message}`);
-      return;
-    }
-    const tsOf = (bn: bigint) => {
-      const ts = blockTs.get(String(bn));
-      if (ts == null) throw new Error(`missing block timestamp for ${bn}`);
-      return ts;
-    };
-
-    const fresh: Fill[] = [];
-    let decodeFailed = false;
-    for (const { a, bundle, failed } of perAdapter) {
-      try { fresh.push(...this.ownVenues(a, await a.decode(this.ctxFor(a), bundle, tsOf, failed), 'fill')); }
-      catch (e) {
-        decodeFailed = true;
-        this.noteOnce('venue.decode.failed', `${a.venues()[0]?.name ?? 'venue'} decode error — holding cursor, retrying: ${(e as Error).message}`, this.vidOf(a));
-      }
-    }
-    // Decode is cursor-critical too: if an adapter cannot decode this range, do
-    // not count any fills from it and do not advance. The exact range is retried.
-    if (decodeFailed) return;
-
-    // every required source succeeded → advance the cursor and ingest.
-    this.lastBlock = head;
-    fresh.sort((a, b) => a.blockNumber - b.blockNumber);
-    // best-effort label enrichment (UNKNOWN → DIRECT / Router - X). Never
-    // cursor-critical: a lookup failure leaves the adapter's honest UNKNOWN.
-    try { await this.attributor.attribute(fresh); } catch { /* labels only */ }
-    for (const f of fresh) this.ingest(f);
-  }
-
-  /** Block timestamps (ms) for the blocks that carry logs (audit B2). */
-  private async blockTimes(blocks: Set<bigint>): Promise<Map<string, number>> {
-    const m = new Map<string, number>();
-    await Promise.all([...blocks].map(async (bn) => {
-      const b = await publicClient.getBlock({ blockNumber: bn });
-      m.set(String(bn), Number(b.timestamp) * 1000);
-    }));
-    return m;
-  }
-
-  private ingest(f: Fill): void {
-    // never store a fill for a venue the registry doesn't know (its volume would
-    // be invisible in the UI / could merge into another venue) — review #3.
-    if (!this.knownVenueIds.has(f.venueId)) { this.noteOnce('venue.foreign', `dropped fill for unknown venue '${f.venueId}'`); return; }
-    // Idempotent (H1): a fill already counted — a re-tail / gap-fill / restart
-    // re-decode of the same on-chain event (deterministic id) — must never
-    // advance the volume buckets again.
-    if (this.countedIds.has(f.id)) return;
-    this.countedIds.add(f.id);
-    this.fills.push(f);
-    if (this.fills.length > 400) {
-      const dropped = this.fills.shift();
-      if (dropped) this.countedIds.delete(dropped.id);
-    }
-    // Keep aging any fill that still has a recoverable (future) markout horizon.
-    if (this.hasFutureMarkoutHorizon(f)) this.pending.add(f);
-    this.dirty.add(f);
-    // Bucket by the fill's execution day, keyed generically by venueId.
-    const d = this.dayFor(f.ts);
-    const vd = (d.byVenue[f.venueId] ??= { usd: 0, swaps: 0 });
-    vd.usd += f.usd;
-    vd.swaps += 1;
-    this.emitMsg({ ch: 'fill', data: f });
-  }
-
-  /** Find/create the daily bucket for a fill's execution timestamp (audit B2). */
-  private dayFor(tsMs: number): DailyVolume {
-    const day = utcDay(tsMs);
-    let d = this.days.find((x) => x.utcDay === day);
-    if (!d) {
-      d = this.emptyDay(day, day === utcDay());
-      this.days.push(d);
-      this.days.sort((a, b) => (a.utcDay < b.utcDay ? -1 : 1));
-    }
-    return d;
-  }
-
-  /** True while a fill still has a null markout horizon whose mark time is in the
-   *  future — i.e. still observable, so it's worth keeping on the pending queue.
-   *  An approximate-price fill is NEVER queued: mid/execPx against a pxApprox
-   *  execPx would fabricate the very markouts the shared contract keeps out of
-   *  the stats (they must stay null, in memory and in SQLite). */
-  private hasFutureMarkoutHorizon(f: Fill, now = Date.now()): boolean {
-    if (f.pxApprox) return false;
-    return MARKOUT_HORIZONS.some((h, i) => f.markoutsBps[i] == null && now < f.ts + h * 1000);
-  }
-
-  /** Join each pending fill to the reference mid at each horizon as it ages. */
-  private ageMarkouts(): void {
-    const now = Date.now();
-    for (const f of [...this.pending]) {
-      // an approximate-price fill must never be aged — mid/execPx against a
-      // pxApprox execPx fabricates markouts the contract excludes. Unreachable
-      // via hasFutureMarkoutHorizon (which refuses to queue them); defensive.
-      if (f.pxApprox) { this.pending.delete(f); continue; }
-      // an UNREGISTERED market has no CEX routing — never fall back to MON/Bybit
-      // (a BTC fill aged vs a $0.02 mid would fabricate absurd markouts). Leave
-      // its markouts null and stop tracking it (defense in depth; adapters gate
-      // discovery/decode on the pair registry so this shouldn't be reachable).
-      if (!pairOf(f.market)) { this.pending.delete(f); this.noteOnce('markout.market.unregistered', `fill market '${f.market}' is not a registered pair — markouts skipped`, f.venueId); continue; }
-      const hist = this.midHist.get(f.market) ?? [];
-      // A horizon that elapsed before we had any mid for THIS pair can't be
-      // computed faithfully — leave it null rather than fabricate it (M1).
-      const earliestMid = hist.length ? hist[0].t : now;
-      const ss = f.side === 'buy' ? 1 : -1;
-      let changed = false, complete = true;
-      for (let i = 0; i < MARKOUT_HORIZONS.length; i++) {
-        if (f.markoutsBps[i] != null) continue;
-        const at = f.ts + MARKOUT_HORIZONS[i] * 1000;
-        if (now < at) { complete = false; continue; }   // horizon not reached yet
-        if (at < earliestMid) continue;                  // elapsed unobserved → leave null
-        const mid = this.midNear(f.market, at);
-        // no near-enough mid ⇒ the horizon stays null (elapsed-unobservable),
-        // and the fill still leaves the pending queue below — never a 0.
-        if (mid > 0 && f.execPx > 0) {
-          f.markoutsBps[i] = ss * (mid / f.execPx - 1) * 1e4;
-          changed = true;
-        }
-      }
-      if (changed) { this.dirty.add(f); this.emitMsg({ ch: 'fill', data: f }); }
-      if (complete) this.pending.delete(f);
-    }
-  }
-  /** the pair mid within ±MID_NEAR_TOL_MS of `t`, else 0 (unmarkable). The
-   *  history is length-capped, not time-capped, and poll() can starve during a
-   *  long catch-up tail — an uncapped "nearest" sample could be minutes off. */
-  private static readonly MID_NEAR_TOL_MS = 6_000;
-  private midNear(market: string, t: number): number {
-    const hist = this.midHist.get(market) ?? [];
-    let best = 0, bestDt = Infinity;
-    for (const s of hist) { const dt = Math.abs(s.t - t); if (dt < bestDt) { bestDt = dt; best = s.mid; } }
-    if (bestDt <= LiveDataSource.MID_NEAR_TOL_MS) return best;
-    // live fallback only when NOW is an honest mark for t
-    return Math.abs(Date.now() - t) <= LiveDataSource.MID_NEAR_TOL_MS ? REFERENCES.midForPair(market) : 0;
-  }
-
-  private cloneDay(d: DailyVolume): DailyVolume { return { ...d, byVenue: { ...d.byVenue } }; }
-
-  /** Today's bucket — find-or-create BY DAY KEY (a proposer-clock-skewed block
-   *  can create tomorrow's row a moment early; assuming "last row = today"
-   *  then spawned a duplicate today that broadcast as $0). Rolls every older
-   *  partial closed. */
-  private today(): DailyVolume {
-    const day = utcDay();
-    let d = this.days.find((x) => x.utcDay === day);
-    if (!d) {
-      d = this.emptyDay(day, true);
-      this.days.push(d);
-      this.days.sort((a, b) => (a.utcDay < b.utcDay ? -1 : 1));
-    }
-    d.partial = true;
-    for (const x of this.days) if (x !== d && x.partial && x.utcDay < day) x.partial = false;
-    return d;
   }
 }

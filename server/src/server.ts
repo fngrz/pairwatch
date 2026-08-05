@@ -4,7 +4,7 @@ import { createServer, type Server } from 'node:http';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { WebSocketServer, WebSocket } from 'ws';
-import { STREAM_PATH, LEADERBOARD_WINDOW_DAYS, type MarketsResponse, type StreamMessage } from '@shared';
+import { STREAM_PATH, type MarketsResponse, type StreamMessage } from '@shared';
 import type { DataSource } from './datasource/index.js';
 import { config } from './config.js';
 import { venueMeta } from './venues/registry.js';
@@ -46,15 +46,14 @@ export function startServer(source: DataSource): Server {
   }
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, source: source.mode, block: source.getState().block });
+    const chains = source.getState().chains.map((c) => ({ id: c.id, block: c.block }));
+    res.json({ ok: true, source: source.mode, chains });
   });
 
   app.get('/api/markets', (_req, res) => {
     const body: MarketsResponse = {
       state: source.getState(),
       quotes: source.getQuotes(),
-      fills: source.getFills(),
-      volume: source.getVolume(),
     };
     res.json(body);
   });
@@ -73,41 +72,6 @@ export function startServer(source: DataSource): Server {
     if (!market || size === undefined) return res.status(400).json({ error: 'market and size query params required' });
     res.json(source.quoteHistory(market, size));
   });
-  app.get('/api/fills', (req, res) => {
-    // ?days=N → last N days (from the persisted store); ?limit caps the count.
-    const days = positiveNumberParam(req.query.days);
-    const sinceMs = days === undefined ? undefined : Date.now() - days * 86_400_000;
-    const requestedLimit = positiveNumberParam(req.query.limit);
-    const limit = Math.min(Math.floor(requestedLimit ?? 1000), 50_000);
-    res.json(source.queryFills({ sinceMs, limit }));
-  });
-  // aggregated leaderboard/markout stats over the FULL window (?days=1|7|30) —
-  // computed server-side next to the rows; shipping raw fills silently truncated
-  // the wide windows at the fetch cap. TAKER-signed; clients derive MAKER.
-  app.get('/api/leaderboard', async (req, res) => {
-    const days = positiveNumberParam(req.query.days) ?? 1;
-    if (!(LEADERBOARD_WINDOW_DAYS as readonly number[]).includes(days)) {
-      return res.status(400).json({ error: `days must be one of ${LEADERBOARD_WINDOW_DAYS.join(', ')}` });
-    }
-    try { res.json(await source.leaderboard(days)); }
-    catch { res.status(500).json({ error: 'aggregation failed' }); }
-  });
-  // QUOTE_UPDATE_BURN: per-venue quote-update gas per UTC day (MON + tx
-  // counts), plus which venues are sampled estimates (UI shows ≈).
-  app.get('/api/gas', (_req, res) => res.json(source.gasSeries()));
-
-  app.get('/api/volume', (req, res) => {
-    // honor ?from=&to= (YYYY-MM-DD, lexicographic). Both scope columns
-    // (cloberVenue / cloberVault) are carried per row and the client selects, so
-    // ?scope is accepted but informational (audit I7).
-    const from = typeof req.query.from === 'string' ? req.query.from : undefined;
-    const to = typeof req.query.to === 'string' ? req.query.to : undefined;
-    let days = source.getVolume();
-    if (from) days = days.filter((d) => d.utcDay >= from);
-    if (to) days = days.filter((d) => d.utcDay <= to);
-    res.json(days);
-  });
-
   // Production single-service: serve the built frontend same-origin (so the
   // relative /api + /stream URLs just work). Skipped in dev (Vite serves it).
   if (config.webDist && existsSync(config.webDist)) {

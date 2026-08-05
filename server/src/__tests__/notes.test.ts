@@ -23,12 +23,12 @@ describe('note shape', () => {
   it('stamps ts + level + code and keeps the venue the note is about', () => {
     const { b } = buf();
     b.note('rpc.failover', 'RPC failover: primary unhealthy — switched to backup-1');
-    b.noteOnce('backfill.range.skipped', 'Metric backfill: RPC archive could not serve blocks near 73050000', 'metric');
+    b.noteOnce('venue.quote.unavailable', 'Metric quote failed: RPC could not serve the multicall', 'metric');
     const [failover, skipped] = b.list();
     expect(failover).toMatchObject({ code: 'rpc.failover', level: 'warn' });
     expect(failover.ts).toBe(T0 + 1_000);
     expect(failover.venue).toBeUndefined();       // not about one venue
-    expect(skipped).toMatchObject({ code: 'backfill.range.skipped', level: 'warn', venue: 'metric' });
+    expect(skipped).toMatchObject({ code: 'venue.quote.unavailable', level: 'warn', venue: 'metric' });
     expect(skipped.ts).toBeGreaterThan(failover.ts);
   });
 
@@ -36,10 +36,10 @@ describe('note shape', () => {
     const { b } = buf();
     // the archive notice is expected and self-healing (it was 5 of the 6 amber
     // counts on a healthy prod box); a dark reference feed hides pairs.
-    b.note('markout.archive.pending', 'Hanji MON/USDC: CEX price archive for 2026-07-31 not published yet');
+    b.note('venue.discovery', 'Uniswap v3 (arbitrum): 3 pool(s)');
     b.note('reference.starved', 'bybit feed has no MONUSDT mid — MON pairs are hidden');
     expect(b.list().map((n) => n.level)).toEqual(['info', 'warn']);
-    expect(NOTE_LEVEL['markout.archive.pending']).toBe('info');
+    expect(NOTE_LEVEL['venue.discovery']).toBe('info');
   });
 
   it('every code is dotted, so the window can group it by subsystem', () => {
@@ -51,7 +51,7 @@ describe('note shape', () => {
 
   it('strips URLs before storing OR printing — provider errors embed the RPC key', () => {
     const { b, printed } = buf();
-    b.note('tail.failed', 'tail failed — holding cursor: HTTP request failed. URL: https://node.example/rpc/deadbeefkey');
+    b.note('rpc.down', 'RPC down: HTTP request failed. URL: https://node.example/rpc/deadbeefkey');
     expect(b.list()[0].msg).not.toMatch(/https?:\/\//);
     expect(b.list()[0].msg).toContain('<rpc>');
     expect(printed[0].msg).not.toMatch(/https?:\/\//);
@@ -75,7 +75,7 @@ describe('window cap', () => {
     b.note('rpc.failover', 'RPC failover: primary unhealthy — switched to backup-1');
     b.note('reference.starved', 'bybit feed has no MONUSDT mid — MON pairs are hidden');
     // a backfill crossing an archive hole notes once per cursor: 40 notes, one window.
-    for (let i = 0; i < 40; i++) b.noteOnce('backfill.range.skipped', `Metric backfill: unreadable range near ${i}`, 'metric');
+    for (let i = 0; i < 40; i++) b.noteOnce('venue.quote.unavailable', `Metric quote failed near ${i}`, 'metric');
     expect(b.list()).toHaveLength(10);
     // the flat shift() cap dropped these two first — they were the oldest.
     expect(codesOf(b)).toContain('rpc.failover');
@@ -84,17 +84,17 @@ describe('window cap', () => {
 
   it('evicts an info note before a warning inside the noisy subsystem', () => {
     const { b } = buf(4);
-    b.note('backfill.start', 'Metric: on-chain backfill 2026-05-13 — blocks 1→2', 'metric');
-    b.note('backfill.paused', 'Metric backfill paused (rpc down); retried automatically', 'metric');
-    b.note('backfill.range.skipped', 'near 1', 'metric');
-    b.note('backfill.range.skipped', 'near 2', 'metric');
-    b.note('backfill.range.skipped', 'near 3', 'metric');
-    expect(codesOf(b)).toEqual(['backfill.paused', 'backfill.range.skipped', 'backfill.range.skipped', 'backfill.range.skipped']);
+    b.note('venue.discovery', 'Metric: 3 pool(s)', 'metric');
+    b.note('venue.quarantined', 'Metric pools quarantined (bad decimals)', 'metric');
+    b.note('venue.quote.unavailable', 'near 1', 'metric');
+    b.note('venue.quote.unavailable', 'near 2', 'metric');
+    b.note('venue.quote.unavailable', 'near 3', 'metric');
+    expect(codesOf(b)).toEqual(['venue.quarantined', 'venue.quote.unavailable', 'venue.quote.unavailable', 'venue.quote.unavailable']);
   });
 
   it('prints every note as it is raised, so an evicted note still exists in the logs', () => {
     const { b, printed } = buf(2);
-    for (const m of ['a', 'b', 'c']) b.note('backfill.range.skipped', m, 'metric');
+    for (const m of ['a', 'b', 'c']) b.note('venue.quote.unavailable', m, 'metric');
     expect(b.list()).toHaveLength(2);
     expect(printed.map((n) => n.msg)).toEqual(['a', 'b', 'c']);
   });

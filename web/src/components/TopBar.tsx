@@ -13,22 +13,8 @@ export function TopBar() {
     return () => clearInterval(t);
   }, []);
 
-  const monPx = d.state ? d.state.monUsd.toFixed(5) : '—';
-  const block = d.state ? fmtInt(d.state.block) : '—';
   const liveColor = d.conn === 'live' ? C.green : d.conn === 'reconnecting' ? C.amber : C.faint;
-
-  // RPC failover health (live source only — sim has no RPC, chip hidden).
-  // CVD-safe: the LABEL changes with the state, never color alone.
-  const rpc = d.state?.rpc;
-  const rpcLabel = rpc ? (rpc.down ? 'DOWN' : rpc.degraded ? rpc.active.toUpperCase() : 'OK') : '';
-  const rpcColor = rpc ? (rpc.down ? C.red : rpc.degraded ? C.amber : C.green) : C.faint;
-  const rpcTitle = rpc
-    ? rpc.down
-      ? 'No RPC endpoint is serving — chain data frozen until one recovers'
-      : rpc.degraded
-        ? `Primary RPC unhealthy — serving from ${rpc.active}${rpc.degradedSinceTs ? ` since ${new Date(rpc.degradedSinceTs).toISOString().slice(11, 16)} UTC` : ''}`
-        : 'RPC healthy — serving from the primary endpoint'
-    : '';
+  const chains = d.state?.chains ?? [];
 
   return (
     <div style={{
@@ -56,17 +42,23 @@ export function TopBar() {
           <span style={{ width: 6, height: 6, borderRadius: '50%', background: liveColor, animation: 'blink 1.6s infinite' }} />
           {d.conn === 'live' ? 'live' : d.conn === 'reconnecting' ? 'reconnecting' : 'connecting'}
         </span>
-        {rpc && (!mobile || rpc.degraded || rpc.down) && (
-          <span role="status" title={rpcTitle} aria-label={rpcTitle}
-            style={{ display: 'flex', alignItems: 'center', gap: 5, color: rpcColor, whiteSpace: 'nowrap' }}>
-            {/* static dot — the blinking one above is socket liveness, this is chain-source health */}
-            <span style={{ width: 6, height: 6, borderRadius: '50%', background: rpcColor }} />
-            RPC {rpcLabel}
-          </span>
-        )}
-        {!mobile && !tablet && <span>MON <span style={{ color: C.text }}>${monPx}</span></span>}
-        {/* on mobile the label words go — the block number and clock read as themselves */}
-        <span style={{ whiteSpace: 'nowrap' }}>{!mobile && 'BLOCK '}<span style={{ color: C.text }}>{block}</span></span>
+        {/* per-chain health chips: block height + RPC failover status. CVD-safe:
+            the title text changes with the state, never color alone. */}
+        {!mobile && chains.map((c) => {
+          const color = c.rpc?.down ? C.red : c.rpc?.degraded ? C.amber : C.green;
+          const title = c.rpc?.down
+            ? `${c.name}: no RPC endpoint serving — venues on it are offline`
+            : c.rpc?.degraded
+              ? `${c.name}: primary RPC unhealthy — serving from ${c.rpc.active}`
+              : `${c.name}: healthy · block ${fmtInt(c.block)}`;
+          return (
+            <span key={c.id} role="status" title={title} aria-label={title}
+              style={{ display: 'flex', alignItems: 'center', gap: 5, whiteSpace: 'nowrap' }}>
+              <span style={{ width: 6, height: 6, borderRadius: '50%', background: color }} />
+              {c.name.toUpperCase()}{!tablet && <span style={{ color: C.text }}>{fmtInt(c.block)}</span>}
+            </span>
+          );
+        })}
         {(mobile || !tablet) && <span style={{ whiteSpace: 'nowrap' }}>{!mobile && 'UTC '}<span style={{ color: C.text }}>{clock}</span></span>}
       </div>
     </div>
