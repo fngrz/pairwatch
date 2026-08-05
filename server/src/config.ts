@@ -82,8 +82,8 @@ export const config = {
   /** Replay each opted-in adapter's Swap logs from its `backfillFromUtc` to seed
    *  deep daily-volume history without a subgraph. Runs in the background (never
    *  blocks boot or the live tail), resumes across restarts, self-heals per boot
-   *  until complete. Set BACKFILL=off to disable (e.g. a range-limited RPC). */
-  backfillEnabled: (env.BACKFILL ?? 'on').toLowerCase() !== 'off',
+   *  until complete. Execution-only default: off; set BACKFILL=on to enable. */
+  backfillEnabled: (env.BACKFILL ?? 'off').toLowerCase() === 'on',
   /** Starting getLogs span for backfill — auto-shrinks on an RPC range error and
    *  floors at getLogsChunk, so it runs as wide as the node allows without 413s. */
   backfillChunk: num('BACKFILL_CHUNK', 800),
@@ -98,8 +98,8 @@ export const config = {
    *  leaderboard window populated instead of empty. Bounded to the UI's widest
    *  window (30d) on purpose — the display never goes deeper (pamm.wtf-aligned),
    *  so venue-lifetime marking would be cost without product. Resumable across
-   *  boots; MARKOUT_BACKFILL=off disables. */
-  markoutBackfill: (env.MARKOUT_BACKFILL ?? 'on').toLowerCase() !== 'off',
+   *  boots. Execution-only default: off; set MARKOUT_BACKFILL=on to enable. */
+  markoutBackfill: (env.MARKOUT_BACKFILL ?? 'off').toLowerCase() === 'on',
   markoutBackfillDays: num('MARKOUT_BACKFILL_DAYS', 30),
   /** Retry cadence for DEFERRED markout backfills (ms). A month's CEX archive
    *  publishes a few days after month end; this sweep re-probes (HEAD, cheap)
@@ -113,10 +113,10 @@ export const config = {
    *  (e.g. "metric@2"). The SET-per-day merge keeps re-scans idempotent. */
   backfillReset: env.BACKFILL_RESET ?? '',
 
-  /** QUOTE_UPDATE_BURN (Volume tab): track the MON each venue's own keeper
-   *  spends on price updates (adapter gasSources()). GAS_METRIC=off disables
-   *  the tracker (the API then serves whatever was already persisted). */
-  gasMetric: (env.GAS_METRIC ?? 'on').toLowerCase() !== 'off',
+  /** QUOTE_UPDATE_BURN (Volume tab): track the gas each venue's own keeper
+   *  spends on price updates (adapter gasSources()). Execution-only default:
+   *  off; set GAS_METRIC=on to enable. */
+  gasMetric: (env.GAS_METRIC ?? 'off').toLowerCase() === 'on',
   /** logs-mode receipt sampling: per processed chunk, fetch at most this many
    *  receipts (evenly strided) and scale by the chunk's tx count. Update txs
    *  have flat gas limits and ride the ~100 gwei base-fee floor, so a modest

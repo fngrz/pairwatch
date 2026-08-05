@@ -1,7 +1,7 @@
 import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import type { MarketState, QuoteSnapshot, QuoteRow, Fill, DailyVolume, VenueMeta, LeaderboardResponse, GasResponse } from '@shared';
+import type { MarketState, QuoteSnapshot, QuoteRow, VenueMeta } from '@shared';
 import { pairOf, cexForBase } from '@shared';
-import { fetchMarkets, fetchFills, fetchLeaderboard, fetchGas, fetchQuoteHistory, connectStream } from './lib/api';
+import { fetchMarkets, fetchQuoteHistory, connectStream } from './lib/api';
 import type { Theme } from './theme';
 
 /** Read the persisted theme, matching the pre-paint script in index.html.
@@ -9,51 +9,23 @@ import type { Theme } from './theme';
 const initialTheme = (): Theme => {
   try { return localStorage.getItem('pamm-theme') === 'dark' ? 'dark' : 'light'; } catch { return 'light'; }
 };
-export type Tab = 'exec' | 'volume' | 'markouts' | 'leaderboard';
 const N = 120; // canvas rolling window (≈60s @ 500ms)
 
 export interface Series { bid: number[]; ask: number[]; }
 
 interface UiState {
-  tab: Tab;
   theme: Theme;
   pair: string;
   size: number;
   // per-venue on/off, keyed by VenueMeta.id. Defaults all registry venues on so
   // the reference benchmark still renders when no propAMM venue has a quote.
   venueToggles: Record<string, boolean>;
-  // markouts
-  mkProto: string; mkSide: string; mkSize: string; mkPaused: boolean;
-  // Volume tab windows — per chart, per the design. The two BAR charts are
-  // brush-windowed (start/end = day indexes into d.volume; null = full
-  // history), each with its own independent brush. The three date-windowed
-  // charts own from→to ISO pairs (null = that bound open ⇒ full range).
-  // Granularities re-bucket the two bar charts ('D'|'W'|'M').
-  volStart: number | null; volEnd: number | null;
-  burnStart: number | null; burnEnd: number | null;
-  volGran: string; burnGran: string;
-  cumFrom: string | null; cumTo: string | null;
-  msFrom: string | null; msTo: string | null;
-  brkFrom: string | null; brkTo: string | null;
-  // leaderboard
-  lbWin: string; lbGroup: string; lbHz: string; lbMk: string; lbWinners: boolean; lbTop: number;
 }
-
-/** the leaderboard window pills → /api/leaderboard days. */
-export const LB_WIN_DAYS: Record<string, number> = { '24H': 1, '7D': 7, '30D': 30 };
 
 interface Dashboard extends UiState {
   conn: 'connecting' | 'live' | 'reconnecting';
   state: MarketState | null;
   quotes: QuoteSnapshot | null;
-  volume: DailyVolume[];
-  fills: Fill[];
-  /** server-side aggregates for the CURRENT leaderboard window (lbWin). */
-  lb: LeaderboardResponse | null;
-  /** the 24h aggregate (outlier feed) — polled while the Markouts tab is open. */
-  lbDay: LeaderboardResponse | null;
-  /** QUOTE_UPDATE_BURN series — polled while the Volume tab is open. */
-  gas: GasResponse | null;
   frame: number;
   // venue registry (from state.venues) + derived views. Everything venue-related
   // in the UI reads these; nothing about a venue is hardcoded client-side.
@@ -71,7 +43,6 @@ interface Dashboard extends UiState {
   set: <K extends keyof UiState>(k: K, v: UiState[K]) => void;
   toggleVenue: (id: string) => void;
   toggleTheme: () => void;
-  resetLb: () => void;
 }
 
 const Ctx = createContext<Dashboard | null>(null);
@@ -90,22 +61,12 @@ function rowFor(q: QuoteSnapshot | null, venueId: string, market: string, size: 
 
 export function DashboardProvider({ children }: { children: ReactNode }) {
   const [ui, setUi] = useState<UiState>({
-    tab: 'exec', theme: initialTheme(), pair: 'MON/USDC', size: 100,
+    theme: initialTheme(), pair: 'MON/USDC', size: 100,
     venueToggles: {},
-    mkProto: 'ALL', mkSide: 'ALL', mkSize: 'ANY', mkPaused: false,
-    volStart: null, volEnd: null, burnStart: null, burnEnd: null,
-    volGran: 'D', burnGran: 'D',
-    cumFrom: null, cumTo: null, msFrom: null, msTo: null, brkFrom: null, brkTo: null,
-    lbWin: '24H', lbGroup: 'PROTOCOL', lbHz: 'T+0S', lbMk: 'MAKER', lbWinners: true, lbTop: 25,
   });
   const [conn, setConn] = useState<'connecting' | 'live' | 'reconnecting'>('connecting');
   const [state, setState] = useState<MarketState | null>(null);
   const [quotes, setQuotes] = useState<QuoteSnapshot | null>(null);
-  const [volume, setVolume] = useState<DailyVolume[]>([]);
-  const [fills, setFills] = useState<Fill[]>([]);
-  const [lb, setLb] = useState<LeaderboardResponse | null>(null);
-  const [lbDay, setLbDay] = useState<LeaderboardResponse | null>(null);
-  const [gas, setGas] = useState<GasResponse | null>(null);
   const [frame, setFrame] = useState(0);
 
   const seriesRef = useRef<Record<string, Series>>({});
@@ -242,35 +203,12 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     const mounted = { v: true };
     const wasDropped = { v: false };
-    // The WS streams volume DELTAS (today's bucket) every tick, and it usually
-    // wins the race against the full REST snapshot. Merging a delta into the
-    // initial empty array made the page render a one-day "history" ($X all-time,
-    // "since today") until the snapshot landed. Gate deltas on the snapshot: the
-    // snapshot carries today's bucket anyway, and the next tick re-syncs it.
-    const snapshotLoaded = { v: false };
-    const pendingFills: { current: Fill[] } = { current: [] };
     const loadSnapshot = async () => {
       try {
-        // markets snapshot + the persisted historical fills window (the tape /
-        // markouts / leaderboard operate on real history, not a live buffer).
-        // The tape only needs a recent window — leaderboard/outlier stats come
-        // pre-aggregated from /api/leaderboard over the FULL window instead
-        // (fetching 30d of raw fills silently truncated at the 20k cap).
-        const [m, hist] = await Promise.all([
-          fetchMarkets(),
-          fetchFills(1, 5000).catch(() => null),
-        ]);
+        const m = await fetchMarkets();
         if (!mounted.v) return;
-        setState(m.state); setQuotes(m.quotes); setVolume(m.volume);
-        snapshotLoaded.v = true;
+        setState(m.state); setQuotes(m.quotes);
         adoptVenues(m.state.venues ?? []);
-        // /api/fills is newest-first; store oldest-first so the cap in
-        // upsertFill drops the genuine oldest, not the newest (audit B4).
-        // Fills broadcast while the snapshot was in flight are NOT in the
-        // response — re-apply them on top instead of discarding.
-        const base = hist && hist.length ? [...hist].reverse() : m.fills;
-        setFills(pendingFills.current.reduce((acc, f) => upsertFill(acc, f), base));
-        pendingFills.current = [];
         quotesRef.current = m.quotes;
         reseed();
         setFrame((f) => f + 1);
@@ -281,11 +219,6 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
     const dispose = connectStream((msg) => {
       if (msg.ch === 'state') { setState(msg.data); adoptVenues(msg.data.venues ?? []); }
       else if (msg.ch === 'quotes') { setQuotes(msg.data); pushSnapshot(msg.data); setFrame((f) => f + 1); }
-      else if (msg.ch === 'volume') { if (snapshotLoaded.v) setVolume((prev) => mergeDay(prev, msg.data)); }
-      else if (msg.ch === 'fill') {
-        if (!snapshotLoaded.v) pendingFills.current.push(msg.data);
-        setFills((prev) => upsertFill(prev, msg.data));
-      }
     }, (s) => {
       setConn(s);
       // mount already fetched the snapshot; re-fetch only after a DROP (missed
@@ -297,37 +230,6 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
     return () => { mounted.v = false; dispose(); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-
-  // server-side leaderboard aggregates: fetch on tab entry + window change, then
-  // poll every 30s while the tab is open (fills stream live, aggregates don't).
-  const lbDays = LB_WIN_DAYS[ui.lbWin] ?? 1;
-  useEffect(() => {
-    if (ui.tab !== 'leaderboard') return;
-    let on = true;
-    const load = () => { fetchLeaderboard(lbDays).then((d) => { if (on) setLb(d); }).catch(() => { /* retried on the next poll */ }); };
-    load();
-    const id = setInterval(load, 30_000);
-    return () => { on = false; clearInterval(id); };
-  }, [ui.tab, lbDays]);
-  // the Markouts tab's OUTLIER_FEED reads the 24h aggregate.
-  useEffect(() => {
-    if (ui.tab !== 'markouts') return;
-    let on = true;
-    const load = () => { fetchLeaderboard(1).then((d) => { if (on) setLbDay(d); }).catch(() => { /* retried on the next poll */ }); };
-    load();
-    const id = setInterval(load, 30_000);
-    return () => { on = false; clearInterval(id); };
-  }, [ui.tab]);
-  // QUOTE_UPDATE_BURN accrues slowly (keeper cadence) — poll every 60s while
-  // the Volume tab is open.
-  useEffect(() => {
-    if (ui.tab !== 'volume') return;
-    let on = true;
-    const load = () => { fetchGas().then((d) => { if (on) setGas(d); }).catch(() => { /* retried on the next poll */ }); };
-    load();
-    const id = setInterval(load, 60_000);
-    return () => { on = false; clearInterval(id); };
-  }, [ui.tab]);
 
   // reseed when the selected pair/size changes
   useEffect(() => { reseed(); setFrame((f) => f + 1); /* eslint-disable-next-line */ }, [ui.pair, ui.size]);
@@ -355,7 +257,7 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
   }, [venuesById, reference]);
 
   const api = useMemo<Dashboard>(() => ({
-    ...ui, conn, state, quotes, volume, fills, lb, lbDay, gas, frame,
+    ...ui, conn, state, quotes, frame,
     venues, displayVenues, baselines, reference, references, referenceFor, venuesById,
     series: seriesRef.current, samples: samplesRef.current,
     set: (k, v) => setUi((s) => ({ ...s, [k]: v })),
@@ -371,34 +273,7 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
       // canvas colors come from JS getters (not var()), so force a repaint.
       setFrame((f) => f + 1);
     },
-    resetLb: () => setUi((s) => ({ ...s, lbWin: '24H', lbGroup: 'PROTOCOL', lbHz: 'T+0S', lbMk: 'MAKER', lbWinners: true, lbTop: 25 })),
-  }), [ui, conn, state, quotes, volume, fills, lb, lbDay, gas, frame, venues, displayVenues, baselines, reference, references, referenceFor, venuesById]);
+  }), [ui, conn, state, quotes, frame, venues, displayVenues, baselines, reference, references, referenceFor, venuesById]);
 
   return <Ctx.Provider value={api}>{children}</Ctx.Provider>;
-}
-
-function mergeDay(days: DailyVolume[], d: DailyVolume): DailyVolume[] {
-  // the WS only ever carries TODAY's bucket — when a delta for a NEW day
-  // arrives (first tick after UTC midnight), close every older partial flag,
-  // or an overnight session renders yesterday dimmed as "(today, partial)".
-  const closeOld = (x: DailyVolume) => (x.partial && x.utcDay < d.utcDay ? { ...x, partial: false } : x);
-  const i = days.findIndex((x) => x.utcDay === d.utcDay);
-  if (i === -1) return [...days.map(closeOld), d];
-  const next = days.map(closeOld);
-  next[i] = d;
-  return next;
-}
-
-function upsertFill(fills: Fill[], f: Fill): Fill[] {
-  const i = fills.findIndex((x) => x.id === f.id);
-  if (i !== -1) {
-    const next = fills.slice();
-    next[i] = f;
-    return next;
-  }
-  // the in-memory buffer only feeds the tape/outlier-merge — a recent window,
-  // not the aggregation base (that's server-side now), so keep it bounded.
-  const next = [...fills, f];
-  if (next.length > 8000) next.shift();
-  return next;
 }
