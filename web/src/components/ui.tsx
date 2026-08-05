@@ -1,4 +1,4 @@
-import type { CSSProperties, ReactNode } from 'react';
+import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { C, cornerTL, cornerBR, pill } from '../theme';
 
 /** Bordered panel with the design's purple corner brackets. */
@@ -59,6 +59,104 @@ export function Field({ label, children }: { label: string; children: ReactNode 
       <span style={{ fontSize: 9, color: C.faint2, letterSpacing: '.08em' }}>{label}</span>
       {children}
     </div>
+  );
+}
+
+export interface MultiOpt {
+  value: string;
+  label: string;
+  /** greyed out + unclickable (e.g. a pair not available on any enabled chain). */
+  disabled?: boolean;
+  /** optional swatch color rendered before the label. */
+  color?: string;
+}
+
+/**
+ * Checkbox multi-select dropdown with a "Select all" row. The trigger shows a
+ * compact summary ("All", "3 of 6", or the single selection). Selection state
+ * lives with the caller (checked = value is ON).
+ */
+export function MultiSelect({ label, options, isOn, onToggle, onSetAll }: {
+  label: string;
+  options: MultiOpt[];
+  isOn: (value: string) => boolean;
+  onToggle: (value: string) => void;
+  onSetAll: (values: string[], on: boolean) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (!open) return;
+    const onDoc = (e: MouseEvent) => { if (!rootRef.current?.contains(e.target as Node)) setOpen(false); };
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setOpen(false); };
+    document.addEventListener('mousedown', onDoc);
+    document.addEventListener('keydown', onKey);
+    return () => { document.removeEventListener('mousedown', onDoc); document.removeEventListener('keydown', onKey); };
+  }, [open]);
+
+  const enabled = options.filter((o) => !o.disabled);
+  const on = enabled.filter((o) => isOn(o.value));
+  const allOn = enabled.length > 0 && on.length === enabled.length;
+  const summary = allOn ? 'All' : on.length === 0 ? 'None' : on.length === 1 ? on[0].label : `${on.length} of ${enabled.length}`;
+
+  const row: CSSProperties = {
+    display: 'flex', alignItems: 'center', gap: 8, width: '100%', textAlign: 'left',
+    padding: '6px 10px', fontSize: 11, cursor: 'pointer', whiteSpace: 'nowrap', color: C.text2,
+  };
+  const box = (checked: boolean, dim = false): ReactNode => (
+    <span aria-hidden style={{
+      width: 12, height: 12, flex: 'none', borderRadius: 3, display: 'flex', alignItems: 'center', justifyContent: 'center',
+      border: `1px solid ${checked ? C.accent : 'var(--pill-border)'}`,
+      background: checked ? C.accent : 'transparent', color: C.accentFg, fontSize: 9, lineHeight: 1,
+      opacity: dim ? 0.35 : 1,
+    }}>{checked ? '✓' : ''}</span>
+  );
+
+  return (
+    <div ref={rootRef} style={{ position: 'relative' }}>
+      <button type="button" aria-haspopup="listbox" aria-expanded={open} onClick={() => setOpen((o) => !o)} style={{
+        display: 'flex', alignItems: 'center', gap: 7, padding: '5px 10px', borderRadius: 4, cursor: 'pointer',
+        fontSize: 11, whiteSpace: 'nowrap', border: '1px solid var(--pill-border)', color: C.text,
+        background: 'transparent',
+      }}>
+        <span style={{ fontSize: 9, color: C.faint2, letterSpacing: '.08em' }}>{label}</span>
+        <span>{summary}</span>
+        <span style={{ fontSize: 8, color: C.faint2 }}>{open ? '▲' : '▼'}</span>
+      </button>
+      {open && (
+        <div role="listbox" aria-multiselectable style={{
+          position: 'absolute', top: 'calc(100% + 4px)', left: 0, zIndex: 80, minWidth: '100%',
+          background: C.panel, border: `1px solid ${C.line}`, borderRadius: 4, padding: '4px 0',
+          boxShadow: '0 6px 24px rgba(0,0,0,0.18)',
+        }}>
+          <button type="button" style={{ ...row, fontWeight: 600, color: C.text }}
+            onClick={() => onSetAll(enabled.map((o) => o.value), !allOn)}>
+            {box(allOn)} Select all
+          </button>
+          <div style={{ height: 1, background: C.line2, margin: '3px 0' }} />
+          {options.map((o) => (
+            <button key={o.value} type="button" role="option" aria-selected={!o.disabled && isOn(o.value)}
+              disabled={o.disabled}
+              title={o.disabled ? 'not available on the enabled chains' : undefined}
+              style={{ ...row, cursor: o.disabled ? 'not-allowed' : 'pointer', color: o.disabled ? C.faint2 : C.text2, opacity: o.disabled ? 0.55 : 1 }}
+              onClick={() => { if (!o.disabled) onToggle(o.value); }}>
+              {box(!o.disabled && isOn(o.value), o.disabled)}
+              {o.color && <span style={{ width: 7, height: 7, borderRadius: '50%', background: o.color, flex: 'none' }} />}
+              {o.label}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** Small on/off toggle pill (label + state). */
+export function TogglePill({ label, on, onClick, title }: { label: string; on: boolean; onClick: () => void; title?: string }) {
+  return (
+    <button type="button" aria-pressed={on} onClick={onClick} title={title} style={pill(on, true)}>
+      {label}
+    </button>
   );
 }
 

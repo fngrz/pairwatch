@@ -68,7 +68,7 @@ export interface VenueMeta {
   name: string;
   /** venue color per theme — the single source of truth for line/bar/swatch color. */
   color: { light: string; dark: string };
-  kind: 'amm' | 'clob' | 'vault' | 'cex';
+  kind: 'amm' | 'propamm' | 'clob' | 'vault' | 'cex';
   role: 'venue' | 'reference' | 'baseline';
   /** which chain this venue lives on (absent for CEX references). */
   chain?: ChainId;

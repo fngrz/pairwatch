@@ -37,6 +37,33 @@ export const LOGO_PURPLE = '#836EF9';
  *  venueId has no registry entry yet, so a swatch/line never renders `undefined`. */
 const VENUE_FALLBACK: Record<Theme, string> = { light: '#8A8375', dark: '#B9BCC6' };
 
+/** Per-chain colors for the grouped styling mode (all venues on one chain share
+ *  a color; the CEX reference keeps its own gold). Distinct in both themes and
+ *  from the Binance gold. */
+export const CHAIN_COLORS: Record<string, { light: string; dark: string }> = {
+  arbitrum: { light: '#1D4ED8', dark: '#60A5FA' }, // arbitrum blue
+  base: { light: '#7B1FA2', dark: '#CE93D8' },     // purple
+  bsc: { light: '#B26A00', dark: '#FFB74D' },      // orange
+  solana: { light: '#0F766E', dark: '#2DD4BF' },   // teal
+};
+export function chainColor(chain: string | undefined, theme: Theme): string {
+  return (chain && CHAIN_COLORS[chain]?.[theme]) || VENUE_FALLBACK[theme];
+}
+
+/** Line dash pattern per venue KIND for the grouped styling mode (line TYPE
+ *  encodes venue type; side is implied by sign — asks above 0, bids below). */
+export const KIND_DASH: Record<string, number[]> = {
+  amm: [],            // solid
+  propamm: [6, 3],    // dashed
+  clob: [2, 3],       // dotted
+  vault: [8, 3, 2, 3],// dash-dot
+  cex: [],            // solid (gold)
+};
+/** Display label per venue kind (the TYPE filter options). */
+export const KIND_LABEL: Record<string, string> = {
+  amm: 'AMM', propamm: 'PropAMM', clob: 'CLOB', vault: 'Vault', cex: 'CEX',
+};
+
 // ── theme-aware getters: canvas + SVG-attribute colors can't use var() ──────
 /**
  * The single source of truth for a venue's line/ribbon/swatch/bar color: read the
