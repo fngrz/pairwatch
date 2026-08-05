@@ -4,6 +4,9 @@ import { createUniswapV3Adapter } from './uniswap-v3.js';
 import { createCamelotV3Adapter } from './camelot-v3.js';
 import { createAerodromeAdapter } from './aerodrome.js';
 import { createPancakeV3Adapter } from './pancake-v3.js';
+import { createOrcaAdapter } from './orca.js';
+import { createRaydiumAdapter } from './raydium.js';
+import { createPhoenixAdapter } from './phoenix.js';
 import { createReferenceRegistry } from './reference.js';
 
 /**
@@ -21,6 +24,9 @@ const ALL_ADAPTERS: VenueAdapter[] = [
   createCamelotV3Adapter(),
   createAerodromeAdapter(),
   createPancakeV3Adapter(),
+  createOrcaAdapter(),
+  createRaydiumAdapter(),
+  createPhoenixAdapter(),
 ];
 
 /** VENUES=id[,id] runs a SUBSET of the registry — the adapter-development loop:
