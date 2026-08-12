@@ -1,14 +1,13 @@
 import { useEffect, useRef } from 'react';
-import { useDashboard } from '../store';
+import { useDashboard, N } from '../store';
 import { CH, KIND_DASH } from '../theme';
 import type { Combo } from '../tabs/Execution';
 
-const N = 120;
-
 /**
- * Streaming DELTA-vs-CEX chart — a STEP (staircase) chart with ONE line per
- * (venue, pair): the venue's mid delta vs its pair's CEX reference mid, in bps
- * (0 = CEX fair price). Because the axis is bps, every selected pair overlays
+ * Streaming SPREAD chart — a smoothed line chart with ONE line per
+ * (venue, pair): the venue's round-trip bid/ask spread in bps of its pair's
+ * CEX mid (0 = zero spread; negative = crossed quotes). Matches the legend's
+ * SPREAD column. Because the axis is bps, every selected pair overlays
  * comparably on one plot.
  *
  * Styling modes:
@@ -53,7 +52,7 @@ export function QuoteCanvas({ combos, colorOf }: { combos: Combo[]; colorOf: (c:
       for (const p of s.mid) { if (p < mn) mn = p; if (p > mx) mx = p; }
     }
     if (!isFinite(mn) || mn === mx) return;
-    // always include 0 (the CEX mid) in the scale — it's the chart's anchor.
+    // always include 0 (zero spread) in the scale — it's the chart's anchor.
     if (mn > 0) mn = 0; if (mx < 0) mx = 0;
     const pad = (mx - mn) * 0.12; mn -= pad; mx += pad;
 
@@ -69,7 +68,7 @@ export function QuoteCanvas({ combos, colorOf }: { combos: Combo[]; colorOf: (c:
       ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(w - padR, y); ctx.stroke();
       ctx.fillStyle = ch.label; ctx.textAlign = 'right'; ctx.fillText(fmtBps(p), padL - 6, y + 3);
     }
-    // the ZERO line — the CEX reference mid — drawn emphasized.
+    // the ZERO line — zero spread (crossed quotes fall below) — drawn emphasized.
     {
       const y = Y(0);
       ctx.strokeStyle = ch.label;
@@ -90,13 +89,16 @@ export function QuoteCanvas({ combos, colorOf }: { combos: Combo[]; colorOf: (c:
       ctx.fillStyle = ch.label2; ctx.fillText('-' + secAgo + 's', x, h - 7);
     }
 
-    const stepPath = (arr: number[]) => {
+    // eased S-curve between consecutive samples — smooth, but the control
+    // points are FLAT (y0/y1), so the curve never leaves the range between the
+    // two real samples: no overshoot, no fabricated spread values.
+    const curvePath = (arr: number[]) => {
       ctx.beginPath();
-      arr.forEach((p, i) => {
-        const x = X(i), y = Y(p);
-        if (!i) ctx.moveTo(x, y);
-        else { ctx.lineTo(x, Y(arr[i - 1])); ctx.lineTo(x, y); } // hold, then step
-      });
+      ctx.moveTo(X(0), Y(arr[0]));
+      for (let i = 1; i < arr.length; i++) {
+        const mx = (X(i - 1) + X(i)) / 2;
+        ctx.bezierCurveTo(mx, Y(arr[i - 1]), mx, Y(arr[i]), X(i), Y(arr[i]));
+      }
     };
 
     for (const c of combos) {
@@ -107,7 +109,7 @@ export function QuoteCanvas({ combos, colorOf }: { combos: Combo[]; colorOf: (c:
       const dash = d.grouped && c.v.role !== 'reference' ? (KIND_DASH[c.v.kind] ?? []) : [];
       ctx.setLineDash(dash);
       ctx.lineWidth = c.v.role === 'baseline' ? 1.9 : 1.5;
-      stepPath(s.mid);
+      curvePath(s.mid);
       ctx.stroke();
       ctx.setLineDash([]);
     }

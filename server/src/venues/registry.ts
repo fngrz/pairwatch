@@ -2,10 +2,9 @@ import type { VenueMeta } from '@shared';
 import type { VenueAdapter, ReferenceRegistry } from './adapter.js';
 import { createUniswapV3Adapter } from './uniswap-v3.js';
 import { createUniswapV4Adapter } from './uniswap-v4.js';
-import { createCamelotV2Adapter } from './camelot-v2.js';
 import { createCamelotV3Adapter } from './camelot-v3.js';
 import { createAerodromeAdapter } from './aerodrome.js';
-import { createPancakeV2Adapter } from './pancake-v2.js';
+import { createRialtoAdapter } from './rialto.js';
 import { createPancakeV3Adapter } from './pancake-v3.js';
 import { createCurveAdapter } from './curve.js';
 import { createOrcaJupAdapter } from './orca-jup.js';
@@ -36,17 +35,13 @@ const ALL_ADAPTERS: VenueAdapter[] = [
   // Arbitrum One
   createUniswapV3Adapter('arbitrum'),
   createUniswapV4Adapter('arbitrum'),
-  createCamelotV2Adapter(),
-  createCamelotV3Adapter(),
-  createPancakeV2Adapter(),
-  createPancakeV3Adapter('arbitrum'),
-  createCurveAdapter(),
   // Base
   createUniswapV3Adapter('base'),
   createAerodromeAdapter(),
   // Robinhood Chain
   createUniswapV3Adapter('robinhood'),
   createUniswapV4Adapter('robinhood'),
+  createRialtoAdapter(),
   // Solana (all via Jupiter)
   createOrcaJupAdapter(),
   createRaydiumJupAdapter(),

@@ -1,7 +1,7 @@
 import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { MarketState, QuoteSnapshot, QuoteRow, VenueMeta } from '@shared';
 import { pairOf, cexForBase } from '@shared';
-import { fetchMarkets, fetchQuoteHistory, connectStream } from './lib/api';
+import { fetchMarkets, connectStream } from './lib/api';
 import type { Theme } from './theme';
 
 /** Read the persisted theme, matching the pre-paint script in index.html.
@@ -9,11 +9,14 @@ import type { Theme } from './theme';
 const initialTheme = (): Theme => {
   try { return localStorage.getItem('pamm-theme') === 'dark' ? 'dark' : 'light'; } catch { return 'light'; }
 };
-const N = 120; // canvas rolling window (≈60s @ 500ms)
+/** canvas rolling window, in samples — ≈3m at the live 5s cadence (kept short
+ *  so the chart fills quickly after a reset; shared with QuoteCanvas). */
+export const N = 36;
 
-/** one chart line per (venue, pair): the venue's MID delta vs the pair's CEX
- *  reference mid, in bps ((bidBps+askBps)/2; a one-sided quote contributes its
- *  real side rather than fabricating a mid). */
+/** one chart line per (venue, pair): the venue's round-trip bid/ask spread
+ *  (spreadBps = askBps − bidBps, measured in bps of the pair's CEX mid) — the
+ *  same number the legend's SPREAD column shows. A one-sided quote has no
+ *  spread and contributes nothing. */
 export interface Series { mid: number[]; }
 
 interface UiState {
@@ -56,6 +59,7 @@ interface Dashboard extends UiState {
   // setters
   set: <K extends keyof UiState>(k: K, v: UiState[K]) => void;
   toggleVenue: (id: string) => void;
+  setVenues: (ids: string[], on: boolean) => void;
   toggleChain: (id: string) => void;
   togglePair: (symbol: string) => void;
   setPairs: (symbols: string[], on: boolean) => void;
@@ -86,7 +90,7 @@ export const comboKey = (venueId: string, market: string): string => `${venueId}
 export function DashboardProvider({ children }: { children: ReactNode }) {
   const [ui, setUi] = useState<UiState>({
     theme: initialTheme(), pairSel: {}, size: 100,
-    venueToggles: {}, chainToggles: {}, kindSel: {}, grouped: false,
+    venueToggles: {}, chainToggles: {}, kindSel: {}, grouped: true,
   });
   const [conn, setConn] = useState<'connecting' | 'live' | 'reconnecting'>('connecting');
   const [state, setState] = useState<MarketState | null>(null);
@@ -99,6 +103,11 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
   // the venue ids the buffers are keyed by — read inside the (stable) stream
   // callback so we never close over a stale registry.
   const idsRef = useRef<string[]>([]);
+  // the plotted value: the venue's round-trip spread (legend parity). The CEX
+  // reference plots its own realized spread too (book walk + taker fees) — a
+  // meaningful execution-cost baseline, not pinned to 0.
+  const spreadOf = (r: QuoteRow): number | null =>
+    r.bidPx > 0 && r.askPx > 0 ? r.spreadBps : null;
   // selected pairs derived from pairSel over the registry markets (missing = ON).
   const marketsOf = (s: MarketState | null): string[] => s?.markets ?? [];
   const selectedPairs = marketsOf(state).filter((m) => ui.pairSel[m] !== false);
@@ -108,7 +117,6 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
   // synchronously on mismatch, so a WS tick arriving between a selection switch
   // and the reseed effect can never append mixed samples.
   const seedKeyRef = useRef('');
-  const seedFetchRef = useRef(''); // key with a history fetch in flight (dedupe)
   const keyOf = () => `${selRef.current.pairs.join(',')}|${selRef.current.size}`;
 
   const pushSnapshot = (q: QuoteSnapshot) => {
@@ -120,12 +128,11 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
         const r = rowFor(q, id, pair, size);
         if (!r) continue;
         const key = comboKey(id, pair);
-        // buffers hold the venue's MID delta vs the pair's CEX mid (bps) — one
-        // line per combo. A one-sided quote contributes its real side rather
-        // than a fabricated mid.
+        // buffers hold the venue's round-trip spread (bps) — one line per
+        // combo, matching the legend's SPREAD column.
         const s = (seriesRef.current[key] ??= { mid: [] });
-        const mid = r.bidPx > 0 && r.askPx > 0 ? (r.bidBps + r.askBps) / 2 : r.bidPx > 0 ? r.bidBps : r.askPx > 0 ? r.askBps : null;
-        if (mid != null) { s.mid.push(mid); if (s.mid.length > N) s.mid.shift(); }
+        const sp = spreadOf(r);
+        if (sp != null) { s.mid.push(sp); if (s.mid.length > N) s.mid.shift(); }
         // only a real, full-size two-sided quote feeds the spread distribution —
         // a partial or one-sided quote is not executable at the requested
         // notional, so it must not skew the stats.
@@ -138,83 +145,20 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
     }
   };
 
-  // reseed the canvas buffers for the current pair/size: clear + a flat pre-fill
-  // from the current matrix as an instant fallback, then replace it with the
-  // server's REAL last-60s quote history as soon as it arrives (so the chart
-  // never fabricates a flat minute — user feedback).
+  // reseed the canvas buffers for the current pair/size: CLEAR and start over.
+  // The chart builds left→right from live ticks only — no flat pre-fill, no
+  // history back-fill (user feedback: a selection change restarts the chart).
   const reseed = () => {
-    const q = quotesRef.current;
-    const { pairs, size } = selRef.current;
+    const { pairs } = selRef.current;
     const keys = idsRef.current.flatMap((id) => pairs.map((p) => comboKey(id, p)));
     seedKeyRef.current = keyOf();
     // Mutate the buffers IN PLACE (keep the seriesRef/samplesRef object references
     // stable) so `d.series` — captured in the api memo — can never point at a stale
-    // pre-reseed object. Clear every buffer, drop de-selected combos, then refill.
+    // pre-reseed object. Clear every buffer, drop de-selected combos.
     const S = seriesRef.current, SM = samplesRef.current;
     for (const k of keys) { const s = (S[k] ??= { mid: [] }); s.mid.length = 0; (SM[k] ??= []).length = 0; }
     for (const k of Object.keys(S)) if (!keys.includes(k)) delete S[k];
     for (const k of Object.keys(SM)) if (!keys.includes(k)) delete SM[k];
-    if (q) {
-      for (const id of idsRef.current) {
-        for (const pair of pairs) {
-          const r = rowFor(q, id, pair, size);
-          if (!r) continue;
-          const k = comboKey(id, pair);
-          const mid = r.bidPx > 0 && r.askPx > 0 ? (r.bidBps + r.askBps) / 2 : r.bidPx > 0 ? r.bidBps : r.askPx > 0 ? r.askBps : null;
-          if (mid == null) continue;
-          // flat pre-fill fallback (no jitter) — holds the scale correct until the
-          // real history lands; real streaming quotes step it (no smoothing).
-          for (let i = 0; i < N; i++) S[k].mid.push(mid);
-        }
-      }
-    }
-    void seedFromHistory(seedKeyRef.current);
-  };
-
-  // replace the flat pre-fill with the server's retained real quote ticks for
-  // this (pair, size). Stale-guarded: a slow response for a pair the user has
-  // already left is discarded (seedKey moved on).
-  const seedFromHistory = async (key: string) => {
-    if (seedFetchRef.current === key) return; // already fetching this key
-    seedFetchRef.current = key;
-    try {
-      const { pairs, size } = selRef.current;
-      const hists = await Promise.all(pairs.map((p) =>
-        fetchQuoteHistory(p, size).then((h) => ({ pair: p, hist: h })).catch(() => ({ pair: p, hist: [] }))));
-      if (seedKeyRef.current !== key) return;
-      const ids = new Set(idsRef.current);
-      const S = seriesRef.current, SM = samplesRef.current;
-      let any = false;
-      for (const { pair, hist } of hists) {
-        if (!hist.length) continue; // keep this pair's flat pre-fill
-        any = true;
-        for (const id of idsRef.current) { const k = comboKey(id, pair); const s = (S[k] ??= { mid: [] }); s.mid.length = 0; (SM[k] ??= []).length = 0; }
-        for (const q of hist) {
-          for (const r of q.rows) {
-            if (!ids.has(r.venueId)) continue;
-            const k = comboKey(r.venueId, pair);
-            const s = (S[k] ??= { mid: [] });
-            const mid = r.bidPx > 0 && r.askPx > 0 ? (r.bidBps + r.askBps) / 2 : r.bidPx > 0 ? r.bidBps : r.askPx > 0 ? r.askBps : null;
-            if (mid != null) { s.mid.push(mid); if (s.mid.length > N) s.mid.shift(); }
-            if (!r.oneSided && r.filledFull && r.bidPx > 0 && r.askPx > 0) {
-              const smp = (SM[k] ??= []);
-              smp.push(r.spreadBps);
-              if (smp.length > 600) smp.shift();
-            }
-          }
-        }
-        // The canvas indexes left→right with "now" at the right edge, so a short
-        // ring (young server) must be LEFT-padded to the window: hold the earliest
-        // observed value flat into the unobserved past, real data ends at now.
-        for (const id of idsRef.current) {
-          const s = S[comboKey(id, pair)];
-          if (!s) continue;
-          if (s.mid.length && s.mid.length < N) s.mid.unshift(...Array(N - s.mid.length).fill(s.mid[0]));
-        }
-      }
-      if (any) setFrame((f) => f + 1);
-    } catch { /* flat pre-fill stays — the stream still steps it live */ }
-    finally { if (seedFetchRef.current === key) seedFetchRef.current = ''; }
   };
 
   // adopt a fresh registry: re-key the per-venue buffers and default a toggle for
@@ -302,6 +246,7 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
     series: seriesRef.current, samples: samplesRef.current,
     set: (k, v) => setUi((s) => ({ ...s, [k]: v })),
     toggleVenue: (id) => setUi((s) => ({ ...s, venueToggles: { ...s.venueToggles, [id]: !s.venueToggles[id] } })),
+    setVenues: (ids, on) => setUi((s) => ({ ...s, venueToggles: { ...s.venueToggles, ...Object.fromEntries(ids.map((id) => [id, on])) } })),
     toggleChain: (id) => setUi((s) => ({ ...s, chainToggles: { ...s.chainToggles, [id]: !s.chainToggles[id] } })),
     togglePair: (m) => setUi((s) => ({ ...s, pairSel: { ...s.pairSel, [m]: s.pairSel[m] === false } })),
     setPairs: (ms, on) => setUi((s) => ({ ...s, pairSel: { ...s.pairSel, ...Object.fromEntries(ms.map((m) => [m, on])) } })),

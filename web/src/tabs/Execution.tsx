@@ -1,17 +1,71 @@
-import { useMemo, useRef } from 'react';
-import { SIZES_USD, TOKENS, CHAINS, pairOf, wrapBasisFor, type ChainId, type VenueMeta, type QuoteRow } from '@shared';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { SIZES_USD, TOKENS, CHAINS, CHAIN_IDS, pairOf, wrapBasisFor, type ChainId, type VenueMeta, type QuoteRow } from '@shared';
 import { useDashboard } from '../store';
-import { comboKey } from '../store';
+import { comboKey, N } from '../store';
 import { useViewport } from '../lib/viewport';
 import { C, hexA, pill, venueColor, chainColor, KIND_LABEL } from '../theme';
-import { Panel, PanelHead, Field, MultiSelect, TogglePill } from '../components/ui';
+import { Panel, PanelHead, Field, MultiSelect, TogglePill, Pills } from '../components/ui';
 import { QuoteCanvas } from '../components/QuoteCanvas';
-import { sgn, sizeLabel, percentile, stdev } from '../lib/format';
+import { sizeLabel, percentile, stdev } from '../lib/format';
 
 const AX = 22; // bps axis half-range for the depth ladder
 
+/** Format an absolute price — enough decimals to be useful without being noisy. */
+const fmtPx = (px: number): string =>
+  px >= 1000 ? px.toFixed(2) : px >= 1 ? px.toFixed(4) : px.toFixed(6);
+
 /** one legend/panel row: an active venue quoting one selected pair. */
 export interface Combo { v: VenueMeta; pair: string; key: string }
+
+/** Unit-conversion disclaimers, tucked behind a "⚠ NOTES" button + popover
+ *  (they're reference material, not something to read on every glance). */
+function BasisNotes({ notes }: { notes: string[] }) {
+  const [open, setOpen] = useState(false);
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const popRef = useRef<HTMLDivElement | null>(null);
+  // right-anchored to the button, but shifted back into view when the anchor
+  // sits near the left edge (narrow viewports wrap the panel-head row).
+  const [shift, setShift] = useState(0);
+  useEffect(() => {
+    if (!open) { setShift(0); return; }
+    const r = popRef.current?.getBoundingClientRect();
+    if (r && r.left < 8) setShift(r.left - 8);
+  }, [open]);
+  useEffect(() => {
+    if (!open) return;
+    const onDoc = (e: MouseEvent) => { if (!rootRef.current?.contains(e.target as Node)) setOpen(false); };
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setOpen(false); };
+    document.addEventListener('mousedown', onDoc);
+    document.addEventListener('keydown', onKey);
+    return () => { document.removeEventListener('mousedown', onDoc); document.removeEventListener('keydown', onKey); };
+  }, [open]);
+  if (!notes.length) return null;
+  return (
+    <div ref={rootRef} style={{ position: 'relative' }}>
+      <button type="button" aria-haspopup="dialog" aria-expanded={open} onClick={() => setOpen((o) => !o)} style={{
+        display: 'flex', alignItems: 'center', gap: 5, padding: '3px 8px', borderRadius: 4, cursor: 'pointer',
+        fontSize: 9, letterSpacing: '.05em', whiteSpace: 'nowrap',
+        border: '1px solid color-mix(in srgb, var(--amber) 45%, transparent)',
+        color: C.amber, background: 'transparent',
+      }}>
+        ⚠ NOTES ({notes.length})
+      </button>
+      {open && (
+        <div ref={popRef} role="dialog" aria-label="unit-conversion notes" style={{
+          position: 'absolute', top: 'calc(100% + 4px)', right: shift, zIndex: 80,
+          width: 'min(440px, 86vw)', background: C.panel, border: `1px solid ${C.line}`, borderRadius: 4,
+          padding: '10px 12px', boxShadow: '0 6px 24px rgba(0,0,0,0.18)',
+        }}>
+          {notes.map((n, i) => (
+            <div key={i} style={{ fontSize: 9.5, color: C.amber, lineHeight: 1.5, padding: i ? '8px 0 0' : 0 }}>
+              ⚠ {n}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
 
 export function ExecutionTab() {
   const d = useDashboard();
@@ -19,6 +73,8 @@ export function ExecutionTab() {
   const size = d.size;
   const allMarkets = d.state?.markets ?? [];
   const selectedPairs = d.selectedPairs;
+  const [sortBy, setSortBy] = useState<'spread' | 'venue'>('spread');
+  const [groupByChain, setGroupByChain] = useState(true);
 
   // (venue, market) combos a venue has EVER quoted this session — STICKY, so a
   // momentary gap in a WS frame can't hide a market or pop chips in/out.
@@ -66,6 +122,17 @@ export function ExecutionTab() {
   const active = chips.filter((v) => d.venueToggles[v.id]);
   const refName = ref?.name ?? 'the CEX reference';
   const taker = (d.state?.takerBps ?? 2.25).toFixed(2);
+  // the chart window in wall-clock terms — derived from the REAL quote cadence
+  // (5s live, 500ms sim), so the label can't drift from the actual span.
+  const spanSec = Math.round(((N - 1) * (d.state?.quoteCadenceMs ?? 5000)) / 1000);
+  const windowLabel = spanSec >= 90 ? `~${Math.round(spanSec / 60)}m` : `~${spanSec}s`;
+
+  // VENUE dropdown options — each chip gets a color swatch.
+  const venueOpts = useMemo(() => chips.map((v) => {
+    const color = d.grouped && v.role !== 'reference' ? chainColor(v.chain, d.theme) : venueColor(v, d.theme);
+    return { value: v.id, label: `${v.name}${v.chain ? ` · ${CHAINS[v.chain].name}` : ''}`, color };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }), [chips.map((v) => v.id).join(','), d.grouped, d.theme]);
 
   // the active (venue, pair) combos — every panel renders from this list.
   const combos: Combo[] = useMemo(() => {
@@ -95,23 +162,33 @@ export function ExecutionTab() {
   const comboColor = (c: Combo): string =>
     d.grouped && c.v.role !== 'reference' ? chainColor(c.v.chain, d.theme) : venueColor(c.v, d.theme);
 
-  // legend — active combos at the selected size, sorted by spread
+  // legend — active combos at the selected size; CEX excluded, spread = bid-ask (askBps − bidBps).
   const legend = useMemo(() => {
-    const leg = combos.map((c) => {
-      const r = row(c, size);
-      return {
-        key: c.key, name: comboName(c), color: comboColor(c), baseline: c.v.role === 'baseline',
-        spread: r?.spreadBps ?? 0, bid: r?.bidBps ?? 0, ask: r?.askBps ?? 0,
-        vsCex: r?.cexAskBps, has: !!r,
-        oneSided: !!r?.oneSided, hasBid: (r?.bidPx ?? 0) > 0, hasAsk: (r?.askPx ?? 0) > 0,
-        full: r?.filledFull ?? true,
-      };
-    }).filter((x) => x.has);
+    const leg = combos
+      .filter((c) => c.v.role !== 'reference')
+      .map((c) => {
+        const r = row(c, size);
+        return {
+          key: c.key, name: comboName(c), color: comboColor(c), baseline: c.v.role === 'baseline',
+          spread: r?.spreadBps ?? 0, bidPx: r?.bidPx ?? 0, askPx: r?.askPx ?? 0,
+          has: !!r, chain: c.v.chain,
+          oneSided: !!r?.oneSided, hasBid: (r?.bidPx ?? 0) > 0, hasAsk: (r?.askPx ?? 0) > 0,
+          full: r?.filledFull ?? true,
+        };
+      }).filter((x) => x.has);
     const rank = (x: { oneSided: boolean; full: boolean }) => (x.oneSided ? 2 : !x.full ? 1 : 0);
-    leg.sort((a, b) => rank(a) - rank(b) || a.spread - b.spread);
+    const cmp = sortBy === 'venue'
+      ? (a: typeof leg[0], b: typeof leg[0]) => a.name.localeCompare(b.name)
+      : (a: typeof leg[0], b: typeof leg[0]) => rank(a) - rank(b) || a.spread - b.spread;
+    if (groupByChain) {
+      const ci = (r: typeof leg[0]) => { const i = CHAIN_IDS.indexOf(r.chain as ChainId); return i >= 0 ? i : 999; };
+      leg.sort((a, b) => ci(a) - ci(b) || cmp(a, b));
+    } else {
+      leg.sort(cmp);
+    }
     return leg;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [combos, size, d.frame, d.theme, d.grouped]);
+  }, [combos, size, d.frame, d.theme, d.grouped, sortBy, groupByChain]);
   const tight = legend.find((x) => !x.oneSided && x.full && !x.baseline)?.key;
 
   // depth ladder — per size, per combo bar widths
@@ -175,8 +252,8 @@ export function ExecutionTab() {
       <div style={{ padding: '18px 18px 10px' }}>
         <div style={{ fontSize: 14, fontWeight: 600, letterSpacing: '.06em' }}>REALTIME EXECUTION COMPARISON</div>
         <div style={{ fontSize: 11, color: C.dim3, marginTop: 6, lineHeight: 1.55, maxWidth: 880 }}>
-          Last 60s of quotes for the selected pairs at the chosen notional, as <span style={{ color: C.text3 }}>one line per venue: its mid delta vs the {refName} reference mid (bps)</span> — 0 is the CEX fair price.{' '}
-          <span style={{ color: C.text3 }}>{refName}</span> walks its live book for the same size and overlays the taker fee ({taker} bps each side) — realized-vs-realized.
+          Last {windowLabel} of quotes for the selected pairs at the chosen notional, as <span style={{ color: C.text3 }}>one line per venue: its round-trip bid/ask spread (bps of the {refName} mid)</span> — 0 = zero spread; below 0 = crossed quotes.{' '}
+          <span style={{ color: C.text3 }}>{refName}</span> walks its live book for the same size and overlays the taker fee ({taker} bps each side) — its line is the realized CEX spread.
         </div>
       </div>
 
@@ -205,66 +282,60 @@ export function ExecutionTab() {
         </Field>
       </div>
       <div style={{ display: 'flex', alignItems: 'center', gap: 16, flexWrap: 'wrap', padding: '0 18px 16px' }}>
-        <Field label="VENUES">
-          <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
-            {chips.map((v) => {
-              const on = d.venueToggles[v.id];
-              const color = d.grouped && v.role !== 'reference' ? chainColor(v.chain, d.theme) : venueColor(v, d.theme);
-              const label = `${v.name}${v.chain ? ` · ${CHAINS[v.chain].name}` : ''}`.toUpperCase();
-              return (
-                <button key={v.id} type="button" aria-pressed={!!on} onClick={() => d.toggleVenue(v.id)} style={{
-                  display: 'flex', alignItems: 'center', gap: 6, padding: '4px 9px', borderRadius: 4, cursor: 'pointer',
-                  fontSize: 11, whiteSpace: 'nowrap',
-                  border: `1px solid ${on ? hexA(color, 0.5) : 'var(--pill-border)'}`,
-                  color: on ? C.text : C.faint2, background: on ? hexA(color, 0.12) : 'transparent',
-                }}>
-                  <span style={{ width: 7, height: 7, borderRadius: '50%', background: on ? color : C.ghost }} />
-                  {label}
-                </button>
-              );
-            })}
-          </div>
-        </Field>
+        <MultiSelect label="VENUE" options={venueOpts}
+          isOn={(id) => !!d.venueToggles[id]}
+          onToggle={(id) => d.toggleVenue(id)}
+          onSetAll={(ids, on) => d.setVenues(ids, on)} />
       </div>
 
       {/* QUOTE — delta vs CEX */}
       <Panel style={{ margin: '0 18px 14px' }}>
-        <PanelHead icon="~" title="DELTA_VS_CEX" sub={`${pairsLabel} · ${sizeLabel(size)} · last 60s · mid delta vs ${refName} (bps)`}
-          right={<div style={{ fontSize: 9, color: C.faint2 }}>one line per venue = mid vs CEX{d.grouped ? ' · color = chain · line type = venue type' : ''} · ★ = tightest</div>} />
+        <PanelHead icon="~" title="SPREAD" sub={`${pairsLabel} · ${sizeLabel(size)} · last ${windowLabel} · bid/ask spread (bps of the ${refName} mid)`}
+          right={
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+              <div style={{ fontSize: 9, color: C.faint2 }}>one line per venue = round-trip spread{d.grouped ? ' · color = chain · line type = venue type' : ''} · ★ = tightest</div>
+              <BasisNotes notes={basisNotes} />
+            </div>
+          } />
         <div style={{ display: 'flex', flexDirection: mobile ? 'column' : 'row', alignItems: mobile ? 'stretch' : 'flex-start', padding: '8px 8px 4px' }}>
           <div style={{ flex: 1, minWidth: 0 }}>
             <QuoteCanvas combos={combos} colorOf={comboColor} />
           </div>
           <div style={{ flex: 'none', width: mobile ? 'auto' : 420, margin: mobile ? '10px 4px 4px' : '6px 8px 0 14px', background: C.overlay, border: `1px solid ${C.line}`, padding: '8px 10px', maxHeight: 360, overflowY: 'auto' }}>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 42px 42px 42px 50px', gap: '2px 6px', fontSize: 8.5, color: C.faint2, letterSpacing: '.05em', paddingBottom: 5, borderBottom: `1px solid ${C.line}` }}>
-              <div>VENUE</div><div style={{ textAlign: 'right' }}>SPREAD</div><div style={{ textAlign: 'right' }}>BID</div><div style={{ textAlign: 'right' }}>ASK</div><div style={{ textAlign: 'right' }}>vs CEX</div>
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center', paddingBottom: 6 }}>
+              <Field label="SORT">
+                <Pills options={[{ label: 'SPREAD', value: 'spread' }, { label: 'A-Z', value: 'venue' }]} value={sortBy} onChange={setSortBy} sm />
+              </Field>
+              <TogglePill label="BY CHAIN" on={groupByChain} onClick={() => setGroupByChain(!groupByChain)} />
             </div>
-            {legend.map((r) => (
-              <div key={r.key} style={{ display: 'grid', gridTemplateColumns: '1fr 42px 42px 42px 50px', gap: '2px 6px', fontSize: 11, padding: '4px 0', alignItems: 'center' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
-                  <span style={{ width: 8, height: 8, borderRadius: 2, background: r.color, flex: 'none' }} />
-                  <span style={{ color: C.text2, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', minWidth: 0 }}>{r.name}</span>
-                  {!r.full
-                    ? <span title="liquidity exhausts before the full notional — the price shown is for a partial fill" style={{ flex: 'none', fontSize: 7.5, color: C.amber, border: `1px solid color-mix(in srgb, var(--amber) 45%, transparent)`, borderRadius: 3, padding: '0 3px', letterSpacing: '.04em' }}>PARTIAL</span>
-                    : r.key === tight
-                      ? <span style={{ flex: 'none', fontSize: 9, color: C.green }}>★</span>
-                      : null}
-                </div>
-                <div style={{ textAlign: 'right', color: r.oneSided || !r.full ? C.faint2 : r.key === tight ? C.green : C.text, fontWeight: 600 }}>{r.oneSided ? '—' : r.spread.toFixed(2)}</div>
-                <div style={{ textAlign: 'right', color: r.hasBid ? C.red : C.faint2 }}>{r.hasBid ? sgn(r.bid) : 'n/a'}</div>
-                <div style={{ textAlign: 'right', color: r.hasAsk ? C.green : C.faint2 }}>{r.hasAsk ? sgn(r.ask) : 'n/a'}</div>
-                <div style={{ textAlign: 'right', color: r.vsCex == null ? C.faint2 : r.vsCex > 0.05 ? C.red : r.vsCex < -0.05 ? C.green : C.dim, fontWeight: 600 }}>
-                  {r.vsCex == null ? '—' : sgn(r.vsCex)}
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 48px 68px 68px', gap: '2px 6px', fontSize: 8.5, color: C.faint2, letterSpacing: '.05em', paddingBottom: 5, borderBottom: `1px solid ${C.line}` }}>
+              <div>VENUE</div><div style={{ textAlign: 'right' }}>SPREAD</div><div style={{ textAlign: 'right' }}>BID</div><div style={{ textAlign: 'right' }}>ASK</div>
+            </div>
+            {legend.map((r, i) => (
+              <div key={r.key}>
+                {groupByChain && (i === 0 || legend[i - 1].chain !== r.chain) && (
+                  <div style={{ fontSize: 9, color: C.faint2, letterSpacing: '.06em', padding: '8px 0 3px', borderBottom: `1px solid ${C.line3}`, fontWeight: 600 }}>
+                    {CHAINS[r.chain as ChainId]?.name?.toUpperCase() ?? 'OTHER'}
+                  </div>
+                )}
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 48px 68px 68px', gap: '2px 6px', fontSize: 11, padding: '4px 0', alignItems: 'center' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                    <span style={{ width: 8, height: 8, borderRadius: 2, background: r.color, flex: 'none' }} />
+                    <span style={{ color: C.text2, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', minWidth: 0 }}>{r.name}</span>
+                    {!r.full
+                      ? <span title="liquidity exhausts before the full notional — the price shown is for a partial fill" style={{ flex: 'none', fontSize: 7.5, color: C.amber, border: `1px solid color-mix(in srgb, var(--amber) 45%, transparent)`, borderRadius: 3, padding: '0 3px', letterSpacing: '.04em' }}>PARTIAL</span>
+                      : r.key === tight
+                        ? <span style={{ flex: 'none', fontSize: 9, color: C.green }}>★</span>
+                        : null}
+                  </div>
+                  <div style={{ textAlign: 'right', color: r.oneSided || !r.full ? C.faint2 : r.key === tight ? C.green : C.text, fontWeight: 600 }}>{r.oneSided ? '—' : r.spread.toFixed(2)}</div>
+                  <div style={{ textAlign: 'right', color: r.hasBid ? C.text2 : C.faint2, fontSize: 10 }}>{r.hasBid ? fmtPx(r.bidPx) : 'n/a'}</div>
+                  <div style={{ textAlign: 'right', color: r.hasAsk ? C.text2 : C.faint2, fontSize: 10 }}>{r.hasAsk ? fmtPx(r.askPx) : 'n/a'}</div>
                 </div>
               </div>
             ))}
           </div>
         </div>
-        {basisNotes.map((n, i) => (
-          <div key={i} style={{ padding: '0 14px 10px', fontSize: 9.5, color: C.amber, lineHeight: 1.5 }}>
-            ⚠ {n}
-          </div>
-        ))}
       </Panel>
 
       {/* BID_ASK_DEPTH */}

@@ -41,11 +41,11 @@ const VENUE_FALLBACK: Record<Theme, string> = { light: '#8A8375', dark: '#B9BCC6
  *  a color; the CEX reference keeps its own gold). Distinct in both themes and
  *  from the Binance gold. */
 export const CHAIN_COLORS: Record<string, { light: string; dark: string }> = {
-  arbitrum: { light: '#1D4ED8', dark: '#60A5FA' }, // arbitrum blue
-  base: { light: '#7B1FA2', dark: '#CE93D8' },     // purple
+  arbitrum: { light: '#FF4B4B', dark: '#FF4B4B' }, // red
+  base: { light: '#3c8aff', dark: '#3c8aff' },     // base blue
   bsc: { light: '#B26A00', dark: '#FFB74D' },      // orange
-  solana: { light: '#0F766E', dark: '#2DD4BF' },   // teal
-  robinhood: { light: '#16A34A', dark: '#4ADE80' },// green
+  solana: { light: '#9945FF', dark: '#9945FF' },   // solana purple
+  robinhood: { light: '#167057', dark: '#167057' },// robinhood green
 };
 export function chainColor(chain: string | undefined, theme: Theme): string {
   return (chain && CHAIN_COLORS[chain]?.[theme]) || VENUE_FALLBACK[theme];
