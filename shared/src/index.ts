@@ -260,8 +260,9 @@ export function cexForBase(_baseKey: string): CexId {
   return 'binance';
 }
 
-/** Notional sizes (USD) probed per pair×side in the exec matrix. */
-export const SIZES_USD = [100, 1000, 10000, 100000] as const;
+/** Notional sizes (USD) probed per pair×side — the columns of the execution
+ *  quality matrix. */
+export const SIZES_USD = [10, 100, 1000, 5000, 10000, 25000, 50000, 100000] as const;
 
 // ──────────────────────────────────────────────────────────────────────────
 // Quotes (Execution view)
@@ -285,6 +286,18 @@ export interface QuoteRow {
   oneSided?: boolean;
   /** venue fee in bps; 0 for CLOB venues. */
   feeBps: number;
+  /** gas units the venue's own quoter measured for the swap behind each side
+   *  (QuoterV2/V4Quoter `gasEstimate`). Absent when the venue reports none. */
+  gasAsk?: number;
+  gasBid?: number;
+  /** QUOTE FIDELITY (API-quoted venues only): last measured divergence between
+   *  the venue's quoted output and a full transaction SIMULATION of that quote,
+   *  in bps — positive = the simulated fill delivered less than the quote
+   *  promised. Sampled on a slow cadence (VERIFY_INTERVAL_MS), so `verifyTs`
+   *  says when; absent for venues whose quotes ARE simulations (on-chain
+   *  quoters) and for unsampled rows. */
+  verifyBps?: number;
+  verifyTs?: number;
   /** realized cost vs the pair's CEX-AS-TAKER at this size, sign-normalized so
    *  positive = on-chain executes worse. Undefined for the CEX row itself. */
   cexAskBps?: number;
@@ -331,20 +344,27 @@ export type NoteCode =
   | 'venue.discovery' | 'venue.discovery.degraded' | 'venue.discovery.failed'
   | 'venue.market.unlisted' | 'venue.upgraded' | 'venue.quarantined'
   | 'venue.quote.unavailable' | 'venue.quote.recovered'
-  | 'venue.foreign'
+  | 'venue.verify.divergence' | 'venue.verify.recovered' | 'venue.verify.unavailable'
+  | 'venue.foreign' | 'venue.api.degraded'
+  | 'venue.sim.divergence' | 'venue.sim.recovered' | 'venue.sim.unavailable'
   // CEX reference feeds
   | 'reference.starved' | 'reference.recovered'
   // the data source itself
-  | 'source.sim' | 'chain.down';
+  | 'source.sim' | 'chain.down' | 'chain.recovered'
+  // the 15-minute snapshot collector
+  | 'tick.complete' | 'tick.failed';
 
 export const NOTE_LEVEL: Record<NoteCode, NoteLevel> = {
   'rpc.failover': 'warn', 'rpc.down': 'warn', 'rpc.recovered': 'info', 'rpc.endpoint.dropped': 'warn',
   'venue.discovery': 'info', 'venue.discovery.degraded': 'warn', 'venue.discovery.failed': 'warn',
   'venue.market.unlisted': 'warn', 'venue.upgraded': 'warn', 'venue.quarantined': 'warn',
   'venue.quote.unavailable': 'warn', 'venue.quote.recovered': 'info',
-  'venue.foreign': 'warn',
+  'venue.verify.divergence': 'warn', 'venue.verify.recovered': 'info', 'venue.verify.unavailable': 'warn',
+  'venue.foreign': 'warn', 'venue.api.degraded': 'warn',
+  'venue.sim.divergence': 'warn', 'venue.sim.recovered': 'info', 'venue.sim.unavailable': 'warn',
   'reference.starved': 'warn', 'reference.recovered': 'info',
-  'source.sim': 'info', 'chain.down': 'warn',
+  'source.sim': 'info', 'chain.down': 'warn', 'chain.recovered': 'info',
+  'tick.complete': 'info', 'tick.failed': 'warn',
 };
 
 export interface StateNote {
@@ -393,4 +413,438 @@ export function percentile(arr: number[], p: number): number {
   const i = (s.length - 1) * p;
   const lo = Math.floor(i), hi = Math.ceil(i);
   return s[lo] + (s[hi] - s[lo]) * (i - lo);
+}
+
+
+// ──────────────────────────────────────────────────────────────────────────
+// Execution quality snapshots — the 15-minute tick model
+// ──────────────────────────────────────────────────────────────────────────
+
+/** Tick cadence: one snapshot of every chain at :00/:15/:30/:45 UTC. */
+export const TICK_INTERVAL_MS = 15 * 60_000;
+/** A tick that has not finished by then is closed with what it has. */
+export const TICK_TIME_LIMIT_MS = 5 * 60_000;
+/** A swap simulation whose output differs from the quoter's by more than this
+ *  (bps) is reported — the two should agree to rounding. */
+export const SIM_DIVERGENCE_BPS = 0.5;
+/** The KR target: percentile rank against the competition. */
+export const KR_TARGET_PERCENTILE = 95;
+
+/** the clock time a moment belongs to (floor to the quarter hour). */
+export function tickFloor(ms: number): number {
+  return Math.floor(ms / TICK_INTERVAL_MS) * TICK_INTERVAL_MS;
+}
+
+export type QuoteStatus = 'ok' | 'no_quote' | 'reverted' | 'partial' | 'no_reference' | 'out_of_band';
+/** how the price was obtained: an on-chain quoter call, a full swap
+ *  simulation (carries gas), or a venue/aggregator HTTP API. */
+export type QuoteMethod = 'quoter' | 'swap_sim' | 'api_quote';
+export type TickChainStatus = 'ok' | 'rpc_down' | 'partial';
+
+/** One stored row: tick × venue × market × size × side. A FAILED quote is a
+ *  row too (status + reason) — the dashboard explains an empty cell from it. */
+export interface SnapshotQuote {
+  chain: ChainId;
+  venueId: string;
+  venueKind: VenueMeta['kind'];
+  market: string;
+  sizeUsd: number;
+  side: Side;
+  /** quote per base; null when nothing was quoted. */
+  px: number | null;
+  /** the pair-terms CEX mid frozen at the start of the tick. */
+  refMid: number | null;
+  /** distance of the executable price from refMid, signed so LOWER IS BETTER:
+   *  buy = px/mid − 1, sell = 1 − px/mid, in bps. */
+  costBps: number | null;
+  filledFull: boolean | null;
+  feeBps: number | null;
+  gasUsed: number | null;
+  gasUsd: number | null;
+  gasBps: number | null;
+  /** the block every on-chain read of this row was pinned to (null for
+   *  API-quoted venues and Solana, which cannot be pinned). */
+  blockNumber: number | null;
+  method: QuoteMethod;
+  status: QuoteStatus;
+  reason: string | null;
+}
+
+export interface TickInfo {
+  /** the clock time of the tick (epoch ms, a quarter hour UTC). */
+  tickTs: number;
+  startedAt: number;
+  finishedAt: number | null;
+  complete: boolean;
+  /** when the CEX reference mids were read (reference-timing risk: compare
+   *  with each chain's blockTs). */
+  refReadAt: number | null;
+}
+
+export interface TickChain {
+  chain: ChainId;
+  /** EVM block number, or the Solana slot. */
+  blockNumber: number | null;
+  blockTs: number | null;
+  status: TickChainStatus;
+  reason: string | null;
+  /** JSON-RPC requests this chain's tick cost. */
+  rpcCalls: number | null;
+}
+
+export interface SnapshotResponse {
+  tick: TickInfo | null;
+  chains: TickChain[];
+  rows: SnapshotQuote[];
+}
+
+/** A PRODUCT is what is compared ACROSS chains: every registered pair of one
+ *  base asset. Exact pairs barely overlap between chains (ETH/USDG exists only
+ *  on Robinhood Chain, cbBTC only on Base), but each pair's cost is measured
+ *  against its OWN pair-terms reference, so costs of one base asset are
+ *  like-for-like across its pairs. */
+export interface Product {
+  /** base asset key ('ETH'). */
+  id: string;
+  label: string;
+  markets: string[];
+}
+
+export const PRODUCTS: Product[] = (() => {
+  const out: Product[] = [];
+  for (const p of PAIRS) {
+    let prod = out.find((x) => x.id === p.base);
+    if (!prod) { prod = { id: p.base, label: `${p.base} / USD`, markets: [] }; out.push(prod); }
+    prod.markets.push(p.symbol);
+  }
+  return out;
+})();
+
+export function productOf(market: string): Product | undefined {
+  return PRODUCTS.find((p) => p.markets.includes(market));
+}
+/** the markets a `market=` query key denotes: a product id ('ETH'), an exact
+ *  pair ('ETH/USDC'), or nothing (= every market). */
+export function marketsForKey(key: string | undefined): string[] {
+  if (!key) return [...MARKETS];
+  const prod = PRODUCTS.find((p) => p.id === key);
+  if (prod) return prod.markets;
+  return MARKETS.includes(key) ? [key] : [];
+}
+
+/** registered pairs whose BOTH legs are deployed on a chain — the markets a
+ *  venue there is expected to quote. */
+export function pairsOnChain(chain: ChainId): string[] {
+  return PAIRS.filter((p) => {
+    const [b, q] = p.symbol.split('/');
+    return !!TOKENS[tokenKeyForDisplay(b)]?.deployments[chain] && !!TOKENS[tokenKeyForDisplay(q)]?.deployments[chain];
+  }).map((p) => p.symbol);
+}
+
+/** One venue × market × size at one tick, both sides folded together. */
+export interface VenueCell {
+  venueId: string;
+  chain: ChainId;
+  venueKind: VenueMeta['kind'];
+  market: string;
+  sizeUsd: number;
+  buyCost: number | null;
+  sellCost: number | null;
+  /** (buy + sell) / 2, gas included — only when BOTH sides fill the full size. */
+  cellCost: number | null;
+  /** mean gas cost of the two sides in bps, when both were measured. */
+  gasBps: number | null;
+  /** 'ok', or the status of the side that keeps the cell empty. */
+  status: QuoteStatus;
+  reason: string | null;
+}
+
+const cellKey = (r: { venueId: string; market: string; sizeUsd: number }) => `${r.venueId}|${r.market}|${r.sizeUsd}`;
+
+/**
+ * Fold a tick's rows into venue cells. Cost ALWAYS includes gas: each side's
+ * gas cost (bps of the size) is added to its price cost, and a cell with no
+ * gas measurement is EMPTY (with the reason) rather than compared gas-free
+ * against cells that carry gas. `includeGas: false` exists for tests and
+ * diagnostics only — no view uses it.
+ */
+export function venueCells(rows: readonly SnapshotQuote[], opts: { includeGas?: boolean } = {}): VenueCell[] {
+  const includeGas = opts.includeGas ?? true;
+  const sides = new Map<string, { buy?: SnapshotQuote; sell?: SnapshotQuote }>();
+  for (const r of rows) {
+    const k = cellKey(r);
+    const s = sides.get(k) ?? {};
+    s[r.side] = r;
+    sides.set(k, s);
+  }
+  const out: VenueCell[] = [];
+  for (const { buy, sell } of sides.values()) {
+    const any = (buy ?? sell)!;
+    const cost = (r?: SnapshotQuote): number | null => {
+      if (!r || r.costBps == null) return null;
+      if (!includeGas) return r.costBps;
+      return r.gasBps == null ? null : r.costBps + r.gasBps;
+    };
+    const buyCost = cost(buy), sellCost = cost(sell);
+    let status: QuoteStatus = 'ok';
+    let reason: string | null = null;
+    for (const [name, r] of [['buy', buy], ['sell', sell]] as const) {
+      if (r && r.status === 'ok') continue;
+      status = r?.status ?? 'no_quote';
+      reason = `${name}: ${r?.reason ?? (r ? r.status : 'no row for this side')}`;
+      break;
+    }
+    if (status === 'ok' && includeGas && (buyCost == null || sellCost == null)) {
+      status = 'no_quote';
+      reason = 'no gas measurement for this venue';
+    }
+    const gasBps = buy?.gasBps != null && sell?.gasBps != null ? (buy.gasBps + sell.gasBps) / 2 : null;
+    out.push({
+      venueId: any.venueId, chain: any.chain, venueKind: any.venueKind, market: any.market, sizeUsd: any.sizeUsd,
+      buyCost, sellCost,
+      cellCost: status === 'ok' && buyCost != null && sellCost != null ? (buyCost + sellCost) / 2 : null,
+      gasBps, status, reason,
+    });
+  }
+  return out;
+}
+
+/** competition ranking over a list of costs: 1 = lowest, ties share a rank. */
+export function rankOf(cost: number, all: readonly number[]): number {
+  return 1 + all.filter((c) => c < cost).length;
+}
+
+/**
+ * KR percentile of one venue against THE COMPETITION: the share of the OTHER
+ * venues in the population whose cost is strictly higher (worse). The venue
+ * itself is not part of its own competition — counted in, the best of N venues
+ * could never exceed (N−1)/N and a 95 target would be unreachable below 20
+ * venues. null when there is no competition to rank against.
+ */
+export function competitionPercentile(cost: number, others: readonly number[]): number | null {
+  if (!others.length) return null;
+  return (100 * others.filter((c) => c > cost).length) / others.length;
+}
+
+/** One chain × size cell of the chain cost matrix. */
+export interface ChainCell {
+  chain: ChainId;
+  sizeUsd: number;
+  /** the chain cost. Last snapshot: the lowest cell cost of the chain's venues
+   *  that fill the full size. Windowed: the MEDIAN over the window's snapshots
+   *  of that per-snapshot best cost. */
+  cost: number | null;
+  /** the venue that sets the cost (last snapshot only; null when windowed). */
+  venueId: string | null;
+  market: string | null;
+  /** the gas part of `cost`, bps (windowed: the median of the best venue's gas). */
+  gasBps: number | null;
+  /** windowed only: snapshots in which the chain filled this size / snapshots
+   *  in the window. */
+  filled?: number;
+  total?: number;
+  /** rank among the chains in this size column (1 = best). */
+  rank: number | null;
+  /** distance from the best chain in the column, bps. */
+  deltaBest: number | null;
+  /** why the cell is empty. */
+  reason: string | null;
+}
+
+/** which venue classes take part: every class, or one (like-for-like). */
+export type KindFilter = 'all' | VenueMeta['kind'];
+
+export type ChainMatrix = Record<string, Record<number, ChainCell>>;
+
+const sizeText = (s: number): string => (s >= 1000 ? `$${s / 1000}k` : `$${s}`);
+const kindOk = (c: VenueCell, kind: KindFilter): boolean => kind === 'all' || c.venueKind === kind;
+
+/** rank each size column over the chains that have a cost (in place). */
+function rankColumns(m: ChainMatrix, chainIds: readonly ChainId[], sizes: readonly number[]): ChainMatrix {
+  for (const size of sizes) {
+    const costs = chainIds.map((c) => m[c][size].cost).filter((c): c is number => c != null);
+    if (!costs.length) continue;
+    const min = Math.min(...costs);
+    for (const chain of chainIds) {
+      const cell = m[chain][size];
+      if (cell.cost == null) continue;
+      cell.rank = rankOf(cell.cost, costs);
+      cell.deltaBest = cell.cost - min;
+    }
+  }
+  return m;
+}
+
+/** the chain's best venue at one size among `cells` (already one chain). */
+function bestCell(cells: readonly VenueCell[], size: number): VenueCell | undefined {
+  let best: VenueCell | undefined;
+  for (const c of cells) if (c.sizeUsd === size && c.cellCost != null && (!best || c.cellCost < best.cellCost!)) best = c;
+  return best;
+}
+
+/**
+ * The matrix at ONE snapshot: per chain × size, the best venue's cell cost,
+ * ranked within each size column. `cells` must already be restricted to the
+ * product's markets.
+ */
+export function chainMatrix(
+  cells: readonly VenueCell[],
+  chains: readonly TickChain[],
+  chainIds: readonly ChainId[],
+  sizes: readonly number[],
+  kind: KindFilter = 'all',
+): ChainMatrix {
+  const out: ChainMatrix = {};
+  for (const chain of chainIds) {
+    out[chain] = {};
+    const status = chains.find((c) => c.chain === chain);
+    const onChain = cells.filter((c) => c.chain === chain);
+    const ofKind = onChain.filter((c) => kindOk(c, kind));
+    for (const size of sizes) {
+      const best = bestCell(ofKind, size);
+      let reason: string | null = null;
+      if (!best) {
+        if (status?.status === 'rpc_down') reason = status.reason ?? 'RPC down at this tick';
+        else if (!onChain.length) reason = 'pair not traded on this chain';
+        else if (!ofKind.length) reason = `no ${kind} venue is tracked for this pair on this chain`;
+        else {
+          const why = [...new Set(ofKind.filter((c) => c.sizeUsd === size).map((c) => c.reason).filter((r): r is string => !!r))].slice(0, 3);
+          reason = `no venue fills ${sizeText(size)}${why.length ? ` — ${why.join('; ')}` : ''}`;
+        }
+      }
+      out[chain][size] = {
+        chain, sizeUsd: size,
+        cost: best?.cellCost ?? null, venueId: best?.venueId ?? null, market: best?.market ?? null,
+        gasBps: best?.gasBps ?? null, rank: null, deltaBest: null, reason,
+      };
+    }
+  }
+  return rankColumns(out, chainIds, sizes);
+}
+
+/**
+ * The matrix over a WINDOW of snapshots: per chain × size, the median over the
+ * window of each snapshot's best-venue cost. One good moment cannot flatter a
+ * chain here — the median is where it usually sits.
+ *
+ * `ticks` holds one entry per COMPLETE snapshot in the window (its venue
+ * cells, product-restricted), including snapshots with nothing for a chain: a
+ * snapshot where the chain could not fill the size counts against its
+ * coverage. A chain that filled the size in fewer than half the snapshots gets
+ * no value — a median over a sliver of the window is not comparable with one
+ * over all of it.
+ */
+export function windowMatrix(
+  ticks: readonly (readonly VenueCell[])[],
+  chainIds: readonly ChainId[],
+  sizes: readonly number[],
+  kind: KindFilter = 'all',
+): ChainMatrix {
+  const total = ticks.length;
+  const out: ChainMatrix = {};
+  for (const chain of chainIds) {
+    out[chain] = {};
+    const perTick = ticks.map((cells) => cells.filter((c) => c.chain === chain));
+    const traded = perTick.some((cells) => cells.length > 0);
+    const perTickKind = perTick.map((cells) => cells.filter((c) => kindOk(c, kind)));
+    const anyKind = perTickKind.some((cells) => cells.length > 0);
+    for (const size of sizes) {
+      const costs: number[] = [];
+      const gases: number[] = [];
+      for (const cells of perTickKind) {
+        const best = bestCell(cells, size);
+        if (!best) continue;
+        costs.push(best.cellCost!);
+        if (best.gasBps != null) gases.push(best.gasBps);
+      }
+      const enough = costs.length > 0 && costs.length * 2 >= total;
+      let reason: string | null = null;
+      if (!enough) {
+        if (!total) reason = 'no snapshot in this window';
+        else if (!traded) reason = 'pair not traded on this chain';
+        else if (!anyKind) reason = `no ${kind} venue is tracked for this pair on this chain`;
+        else reason = `filled ${sizeText(size)} in only ${costs.length} of ${total} snapshots — too few for a median`;
+      }
+      out[chain][size] = {
+        chain, sizeUsd: size,
+        cost: enough ? percentile(costs, 0.5) : null, venueId: null, market: null,
+        gasBps: enough && gases.length ? percentile(gases, 0.5) : null,
+        filled: costs.length, total, rank: null, deltaBest: null, reason,
+      };
+    }
+  }
+  return rankColumns(out, chainIds, sizes);
+}
+
+/** GET /api/matrix — the windowed chain cost matrix for one product. */
+export interface MatrixResponse {
+  market: string;
+  from: number;
+  to: number;
+  /** complete snapshots in the window. */
+  ticks: number;
+  matrix: ChainMatrix;
+}
+
+/** The KR reading for one chain at one product × size. */
+export interface KrCell {
+  product: string;
+  sizeUsd: number;
+  chain: ChainId;
+  /** the chain's best venue in this cell. */
+  venueId: string;
+  cost: number;
+  /** null when the chain's best venue has no competition in this cell. */
+  percentile: number | null;
+  /** how many venues it was ranked against. */
+  competitors: number;
+}
+
+/**
+ * KR percentile of the BEST venue on `chain`, for every product × size where
+ * the chain has a venue filling the full size. Population (v1 definition): all
+ * venues on all chains that fill the full size for that product × size.
+ */
+export function krCells(cells: readonly VenueCell[], chain: ChainId, sizes: readonly number[], products: readonly Product[] = PRODUCTS): KrCell[] {
+  const out: KrCell[] = [];
+  for (const product of products) {
+    for (const size of sizes) {
+      const pop = cells.filter((c) => c.sizeUsd === size && c.cellCost != null && product.markets.includes(c.market));
+      let best: VenueCell | undefined;
+      for (const c of pop) if (c.chain === chain && (!best || c.cellCost! < best.cellCost!)) best = c;
+      if (!best) continue;
+      const others = pop.filter((c) => c !== best).map((c) => c.cellCost!);
+      out.push({
+        product: product.id, sizeUsd: size, chain, venueId: best.venueId, cost: best.cellCost!,
+        percentile: competitionPercentile(best.cellCost!, others), competitors: others.length,
+      });
+    }
+  }
+  return out;
+}
+
+/** One tick of /api/history: chain cost per chain and cell cost per venue. */
+export interface HistoryPoint {
+  tickTs: number;
+  chains: Partial<Record<ChainId, number | null>>;
+  /** keyed `${venueId}|${market}`. */
+  venues: Record<string, number | null>;
+}
+
+export interface HistoryResponse {
+  market: string;
+  sizeUsd: number;
+  points: HistoryPoint[];
+}
+
+export interface MetaResponse {
+  source: DataSourceMode;
+  chains: { id: ChainId; name: string }[];
+  venues: VenueMeta[];
+  markets: string[];
+  products: Product[];
+  sizesUsd: number[];
+  tickIntervalMs: number;
+  /** whether the 5-second quote stream is running (LIVE_STREAM=1). */
+  liveStream: boolean;
 }

@@ -19,7 +19,9 @@
       ],
       "port": 5173,
       "env": {
-        "DATA_SOURCE": "sim"
+        "DATA_SOURCE": "sim",
+        "API_PORT": "8788",
+        "BACKEND_URL": "http://localhost:8788"
       }
     },
     {

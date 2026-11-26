@@ -1,0 +1,125 @@
+import type { ChainId, QuoteMethod, QuoteRow, Side, SnapshotQuote, VenueMeta } from '@shared';
+import type { QuoteMiss } from '../venues/adapter.js';
+import { gasUsdOf, type GasPricing } from '../chain/gas.js';
+import type { SwapSimResult } from '../chain/swap-sim.js';
+
+/**
+ * QuoteRow[] (an adapter's answer) → SnapshotQuote[] (what a tick stores).
+ *
+ * The stored grid is COMPLETE: every venue × market it is expected to quote ×
+ * size × side gets a row, and a leg with no price carries the status and the
+ * reason. That is what lets the dashboard leave a cell empty AND say why —
+ * a missing row would be indistinguishable from a venue nobody asked.
+ *
+ * Pure (no clock, no I/O) so the status ladder is unit-tested.
+ */
+
+export interface VenueOutcome {
+  venue: VenueMeta;
+  chain: ChainId;
+  method: QuoteMethod;
+  /** the markets this venue is expected to quote (pairs deployed on its chain). */
+  markets: readonly string[];
+  sizes: readonly number[];
+  /** the adapter's rows for THIS venue. */
+  rows: readonly QuoteRow[];
+  /** legs the adapter reported as failed. */
+  misses: readonly QuoteMiss[];
+  /** set when nothing could be asked or the adapter threw / timed out. */
+  error?: string;
+  /** why the venue is dark, when it has said so (its standing
+   *  venue.quote.unavailable note). */
+  darkReason?: string;
+  /** frozen pair-terms reference mid per market (≤0 / absent = unavailable). */
+  mids: ReadonlyMap<string, number>;
+  /** the pinned block; null for API-quoted venues and Solana. */
+  blockNumber: number | null;
+  /** the chain's gas price at the tick — turns a quoter gas estimate into USD. */
+  gas?: GasPricing;
+  /** the tick's swap simulations for this venue, keyed `${market}|${size}|${side}`.
+   *  A simulated leg takes its gas from the simulation and is stored as
+   *  method 'swap_sim'. */
+  sims?: ReadonlyMap<string, SwapSimResult>;
+  /** a flat per-swap network fee in USD, for venues with no gas estimate of
+   *  their own on a flat-fee chain (Solana's signature fee). */
+  flatGasUsd?: number;
+}
+
+const SIDES: readonly Side[] = ['buy', 'sell'];
+
+/** cost in bps, signed so lower is better on both sides. */
+export function costBps(side: Side, px: number, mid: number): number {
+  return side === 'buy' ? (px / mid - 1) * 1e4 : (1 - px / mid) * 1e4;
+}
+
+/** (quoted − simulated) / quoted in bps: positive = the executed swap returned
+ *  LESS than the quoter said. */
+export function simDivergenceBps(quotedOut: bigint, simOut: bigint): number {
+  if (quotedOut <= 0n) return 0;
+  return Number(((quotedOut - simOut) * 100_000_000n) / quotedOut) / 10_000;
+}
+
+export function toSnapshotRows(o: VenueOutcome): SnapshotQuote[] {
+  const rowBy = new Map<string, QuoteRow>();
+  for (const r of o.rows) rowBy.set(`${r.market}|${r.sizeUsd}`, r);
+  const missBy = new Map<string, QuoteMiss>();
+  for (const m of o.misses) missBy.set(`${m.market}|${m.sizeUsd}|${m.side}`, m);
+  const quotedMarkets = new Set(o.rows.map((r) => r.market));
+  for (const m of o.misses) quotedMarkets.add(m.market);
+
+  const out: SnapshotQuote[] = [];
+  for (const market of o.markets) {
+    const mid = o.mids.get(market) ?? 0;
+    for (const sizeUsd of o.sizes) {
+      const row = rowBy.get(`${market}|${sizeUsd}`);
+      for (const side of SIDES) {
+        const base: SnapshotQuote = {
+          chain: o.chain, venueId: o.venue.id, venueKind: o.venue.kind, market, sizeUsd, side,
+          px: null, refMid: mid > 0 ? mid : null, costBps: null, filledFull: null, feeBps: null,
+          gasUsed: null, gasUsd: null, gasBps: null, blockNumber: o.blockNumber,
+          method: o.method, status: 'no_quote', reason: null,
+        };
+        const px = row ? (side === 'buy' ? row.askPx : row.bidPx) : 0;
+        const miss = missBy.get(`${market}|${sizeUsd}|${side}`);
+        if (o.error) {
+          base.reason = o.error;
+        } else if (mid <= 0) {
+          base.status = 'no_reference';
+          base.reason = `no CEX reference mid for ${market} at this tick`;
+        } else if (row && px > 0) {
+          base.px = px;
+          base.costBps = costBps(side, px, mid);
+          base.filledFull = row.filledFull;
+          base.feeBps = row.feeBps;
+          const sim = o.sims?.get(`${market}|${sizeUsd}|${side}`);
+          const simGas = sim && 'gas' in sim ? sim.gas : undefined;
+          if (simGas !== undefined) base.method = 'swap_sim';
+          // execution gas: the simulated swap, else the quoter's own estimate
+          const execGas = simGas ?? (side === 'buy' ? row.gasAsk : row.gasBid);
+          if (o.gas && execGas !== undefined && o.gas.nativeUsd > 0) {
+            const g = gasUsdOf(o.gas, execGas);
+            base.gasUsed = g.gasUsed;
+            base.gasUsd = g.gasUsd;
+          } else if (o.flatGasUsd !== undefined) {
+            base.gasUsd = o.flatGasUsd;
+          }
+          if (base.gasUsd != null) base.gasBps = (base.gasUsd / sizeUsd) * 1e4;
+          if (row.filledFull) base.status = 'ok';
+          else { base.status = 'partial'; base.reason = 'liquidity exhausts before the full size'; }
+        } else if (miss) {
+          base.status = miss.status;
+          base.reason = miss.reason;
+          if (miss.px !== undefined && miss.px > 0) { base.px = miss.px; base.costBps = costBps(side, miss.px, mid); }
+        } else if (o.darkReason) {
+          base.reason = o.darkReason;
+        } else if (!quotedMarkets.has(market)) {
+          base.reason = `${o.venue.name} has no pool or market for ${market}`;
+        } else {
+          base.reason = 'no quote at this size';
+        }
+        out.push(base);
+      }
+    }
+  }
+  return out;
+}

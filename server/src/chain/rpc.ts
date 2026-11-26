@@ -18,6 +18,30 @@ export interface ChainContext {
   onRpcEvent: (cb: (n: RpcNote & { chain: ChainId }) => void) => void;
   /** boot sanity: verifies the numeric chain id on every endpoint. */
   probe: () => Promise<{ ok: boolean; block: number; reason?: string }>;
+  /** JSON-RPC requests sent through this chain's client since boot (the
+   *  snapshot collector diffs it to report a tick's RPC load). */
+  rpcCalls: () => number;
+}
+
+/** client actions that read chain state at a block. */
+const BLOCK_READS = new Set(['multicall', 'readContract', 'call', 'simulateContract', 'estimateGas', 'estimateContractGas', 'getBalance', 'getStorageAt', 'getCode']);
+
+/**
+ * A view of `client` whose state reads are all pinned to ONE block — the single
+ * place a snapshot tick's block logic lives. Adapters keep calling
+ * `client.multicall(...)` unchanged; without this, each call resolves 'latest'
+ * on its own and two venues of one tick can read different states. An explicit
+ * blockNumber/blockTag on a call wins (an adapter that really wants 'latest').
+ */
+export function pinClient(client: PublicClient, blockNumber: bigint): PublicClient {
+  return new Proxy(client, {
+    get(target, prop, receiver) {
+      const v = Reflect.get(target, prop, receiver);
+      if (typeof prop !== 'string' || !BLOCK_READS.has(prop) || typeof v !== 'function') return v;
+      return (args: Record<string, unknown> = {}) =>
+        (v as (a: unknown) => unknown).call(target, args.blockNumber !== undefined || args.blockTag !== undefined ? args : { ...args, blockNumber });
+    },
+  });
 }
 
 function buildChain(spec: ChainSpec): ChainContext {
@@ -25,6 +49,7 @@ function buildChain(spec: ChainSpec): ChainContext {
   const urls = [rpc.http, ...rpc.backups.filter((u) => u !== rpc.http)];
   const label = (i: number) => (i === 0 ? 'primary' : `backup-${i}${urls[i] === spec.publicRpc ? ' (public)' : ''}`);
   const breaker = new RpcBreaker();
+  let rpcCalls = 0;
 
   const viemChain = defineChain({
     id: spec.evmId!,
@@ -48,7 +73,7 @@ function buildChain(spec: ChainSpec): ChainContext {
       name: 'Failover HTTP',
       type: 'failover',
       retryCount: 0,
-      request: (args) => breaker.request(args) as Promise<any>,
+      request: (args) => { rpcCalls++; return breaker.request(args) as Promise<any>; },
     });
   };
 
@@ -61,6 +86,7 @@ function buildChain(spec: ChainSpec): ChainContext {
     rpcStatus: () => breaker.status(),
     onRpcEvent: (cb) => breaker.subscribe((n) => cb({ ...n, chain: spec.id })),
     probe: () => breaker.verify(spec.evmId!),
+    rpcCalls: () => rpcCalls,
   };
 }
 

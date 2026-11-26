@@ -2,7 +2,7 @@ import { getAddress, parseAbi } from 'viem';
 import type { QuoteRow, VenueMeta } from '@shared';
 import { PAIRS, TOKENS, tokenKeyForDisplay } from '@shared';
 import { evmClient, type VenueAdapter, type AdapterContext } from './adapter.js';
-import { createQuoteOutageReporter } from './quote-health.js';
+import { createQuoteOutageReporter, legFailure } from './quote-health.js';
 
 /**
  * Camelot v2 adapter (Arbitrum) — a Uniswap-V2-style constant-product AMM with
@@ -151,23 +151,33 @@ export function createCamelotV2Adapter(): VenueAdapter {
       }
       if (!calls.length) return [];
       const qRes = await client.multicall({ contracts: calls, allowFailure: true, batchSize: 4096 });
-      if (reportOutage(ctx, qRes)) return [];
+      // an all-failed round still walks the legs below, so each records its revert
+      reportOutage(ctx, qRes);
 
       const rowByKey = new Map<string, QuoteRow>();
       const ts = Date.now();
       for (let i = 0; i < legs.length; i++) {
         const l = legs[i];
         const r = qRes[i];
-        if (r.status !== 'success') continue; // pool can't serve this leg — stays one-sided/absent
+        if (r.status !== 'success') { // pool can't serve this leg — stays one-sided/absent
+          ctx.miss?.({ market: l.m.market, sizeUsd: l.size, side: l.side, status: 'reverted', reason: legFailure(r.error) });
+          continue;
+        }
         const amountOut = r.result as bigint;
-        if (amountOut === 0n) continue;
+        if (amountOut === 0n) {
+          ctx.miss?.({ market: l.m.market, sizeUsd: l.size, side: l.side, status: 'no_quote', reason: 'quoter returned zero output' });
+          continue;
+        }
         const mid = ctx.pricer.pairMid(l.m.market);
         // realized pair-terms price for the leg (getAmountOut is fee-inclusive)
         const px = l.side === 'buy'
           ? l.inHuman / (Number(amountOut) / 10 ** l.m.base.dec)   // quote in / base out
           : (Number(amountOut) / 10 ** l.m.quote.dec) / l.inHuman; // quote out / base in
         const bps = (px / mid - 1) * 1e4;
-        if (!Number.isFinite(bps) || Math.abs(bps) > PER_SIDE_BAND_BPS) continue; // not a comparable execution
+        if (!Number.isFinite(bps) || Math.abs(bps) > PER_SIDE_BAND_BPS) { // not a comparable execution
+          ctx.miss?.({ market: l.m.market, sizeUsd: l.size, side: l.side, status: 'out_of_band', px, reason: `${Number.isFinite(bps) ? bps.toFixed(0) : '∞'}bps from the reference — outside the ±${PER_SIDE_BAND_BPS}bps sanity band` });
+          continue;
+        }
         const key = `${l.m.market}|${l.size}`;
         let row = rowByKey.get(key);
         if (!row) {

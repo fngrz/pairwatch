@@ -1,7 +1,7 @@
-import { BaseSource } from './index.js';
+import { BaseSource, type TickCapture } from './index.js';
 import {
-  MARKETS, SIZES_USD, CHAINS, CHAIN_IDS, pairOf,
-  type DataSourceMode, type MarketState, type QuoteSnapshot, type QuoteRow, type VenueMeta,
+  MARKETS, SIZES_USD, CHAINS, CHAIN_IDS, pairOf, pairsOnChain,
+  type ChainId, type DataSourceMode, type MarketState, type NoteCode, type QuoteSnapshot, type QuoteRow, type SnapshotQuote, type VenueMeta,
 } from '@shared';
 import { config } from '../config.js';
 import { NoteBuffer } from '../notes.js';
@@ -71,7 +71,7 @@ export class SimDataSource extends BaseSource {
   private quoteAt(id: string, market: string, size: number): { bidBps: number; askBps: number; bidPx: number; askPx: number } {
     const mid = this.basePx(market);
     const p = this.param[id];
-    const sizeStep = Math.log10(size / 100);
+    const sizeStep = Math.log10(size / 10);
     const hsz = p.half + p.slip * sizeStep;
     const o = p.offset;
     const bid = o - hsz, ask = o + hsz;
@@ -82,16 +82,59 @@ export class SimDataSource extends BaseSource {
    *  tokens exist on their chain — mirror that with a simple split so the sim
    *  shows honest per-chain coverage. */
   private marketsFor(v: VenueMeta): string[] {
-    if (!v.chain) return [...MARKETS];
-    return MARKETS.filter((m) => {
-      if (m === 'WBTC/USDC') return v.chain === 'arbitrum';
-      if (m === 'cbBTC/USDC') return v.chain === 'base';
-      if (m === 'BTCB/USDC' || m === 'BNB/USDC') return v.chain === 'bsc';
-      if (m === 'SOL/USDC') return v.chain === 'solana';
-      if (m === 'ETH/USDG') return v.chain === 'robinhood';
-      if (m === 'ETH/USDC') return v.chain !== 'solana' && v.chain !== 'robinhood';
-      return true;
+    return v.chain ? pairsOnChain(v.chain) : [...MARKETS];
+  }
+
+  // ── snapshot tick ─────────────────────────────────────────────────────────
+  raise(code: NoteCode, msg: string, venue?: string): void { this.notes.note(code, msg, venue); }
+
+  /** synthetic gas cost of one swap per chain (USD) — dev only. */
+  private static GAS_USD: Partial<Record<ChainId, number>> = { arbitrum: 0.03, base: 0.015, bsc: 0.08, robinhood: 0.006, solana: 0.0008 };
+
+  /**
+   * One fabricated tick with the same shape a live tick stores, including the
+   * failure rows a dashboard must cope with: venues that cannot fill the
+   * larger sizes ('partial') and one quoter revert. Spreads still come from
+   * registry order — fine for UI wiring, meaningless as a venue ranking.
+   */
+  async collectTick(_tickTs: number, _deadlineAt: number): Promise<TickCapture> {
+    for (let i = 0; i < 8; i++) this.mutate();
+    for (const id of CHAIN_IDS) this.blocks[id] += id === 'robinhood' ? 9000 : id === 'arbitrum' ? 3600 : 450;
+    const rows: SnapshotQuote[] = [];
+    const depthCaps = [100000, 100000, 50000, 25000];
+    this.display.forEach((v, i) => {
+      if (!v.chain) return;
+      const gasUsd = SimDataSource.GAS_USD[v.chain] ?? null;
+      for (const market of this.marketsFor(v)) {
+        const mid = this.basePx(market);
+        for (const size of SIZES_USD) {
+          const q = this.quoteAt(v.id, market, size);
+          const full = size <= depthCaps[i % depthCaps.length];
+          const reverted = i === 2 && size === 100000;
+          for (const side of ['buy', 'sell'] as const) {
+            const px = side === 'buy' ? q.askPx : q.bidPx;
+            rows.push({
+              chain: v.chain, venueId: v.id, venueKind: v.kind, market, sizeUsd: size, side,
+              px: reverted ? null : px, refMid: mid,
+              costBps: reverted ? null : side === 'buy' ? q.askBps : -q.bidBps,
+              filledFull: reverted ? null : full, feeBps: reverted ? null : v.kind === 'amm' ? 5 : 0,
+              gasUsed: gasUsd == null || reverted || v.chain === 'solana' ? null : 120_000 + i * 15_000,
+              gasUsd: reverted ? null : gasUsd, gasBps: gasUsd == null || reverted ? null : (gasUsd / size) * 1e4,
+              blockNumber: v.chain === 'solana' ? null : this.blocks[v.chain],
+              method: v.chain === 'solana' ? 'api_quote' : 'swap_sim',
+              status: reverted ? 'reverted' : full ? 'ok' : 'partial',
+              reason: reverted ? 'quoter reverted: SPL (simulated)' : full ? null : 'liquidity exhausts before the full size',
+            });
+          }
+        }
+      }
     });
+    const chains = [...new Set(this.display.map((v) => v.chain).filter((c): c is ChainId => !!c))];
+    return {
+      refReadAt: _tickTs,
+      chains: chains.map((chain) => ({ chain, blockNumber: this.blocks[chain] ?? null, blockTs: _tickTs, status: 'ok' as const, reason: null, rpcCalls: 0 })),
+      rows,
+    };
   }
 
   private buildMatrix(): QuoteRow[] {

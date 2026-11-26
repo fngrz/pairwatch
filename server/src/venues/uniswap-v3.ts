@@ -2,7 +2,7 @@ import { getAddress, parseAbi } from 'viem';
 import type { ChainId, QuoteRow, VenueMeta } from '@shared';
 import { PAIRS, TOKENS, tokenKeyForDisplay } from '@shared';
 import { evmClient, type VenueAdapter, type AdapterContext } from './adapter.js';
-import { createQuoteOutageReporter } from './quote-health.js';
+import { createQuoteOutageReporter, legFailure } from './quote-health.js';
 
 /**
  * Uniswap v3 adapter, parameterized by chain — the first multi-chain venue and
@@ -71,6 +71,7 @@ const SINCE: Partial<Record<ChainId, string>> = {
 interface UniMarket {
   market: string;
   fee: number;           // tier in pips
+  pool: `0x${string}`;   // the pool itself — the swap simulation trades against it directly
   feeBps: number;        // tier in bps (500 pips → 5)
   base: { addr: `0x${string}`; dec: number; tok: string };
   quote: { addr: `0x${string}`; dec: number; tok: string };
@@ -120,6 +121,9 @@ export function createUniswapV3Adapter(chain: ChainId): VenueAdapter {
         })),
         allowFailure: true,
       });
+      // every lookup FAILED (as opposed to answering "no pool"): that is the RPC,
+      // not the venue — throw so the known markets stand (discover() must merge).
+      if (poolRes.length && poolRes.every((r) => r.status !== 'success')) throw new Error('pool lookup failed on every candidate (RPC unavailable)');
       const existing: Array<{ cand: Cand; pool: `0x${string}` }> = [];
       poolRes.forEach((r, i) => {
         if (r.status !== 'success') return;
@@ -161,7 +165,7 @@ export function createUniswapV3Adapter(chain: ChainId): VenueAdapter {
         else s.bid = (Number(amountOut) / 10 ** c._e.cand.quote.dec) / c._in;
         spreadByPool.set(c._e.pool, s);
       });
-      const best = new Map<string, { cand: Cand; score: number }>();
+      const best = new Map<string, { cand: Cand; pool: `0x${string}`; score: number }>();
       const liqOf = new Map(live.map((e, _i) => [e.pool, 0n]));
       existing.forEach((e, i) => { if (liqRes[i].status === 'success') liqOf.set(e.pool, liqRes[i].result as bigint); });
       for (const e of live) {
@@ -172,10 +176,10 @@ export function createUniswapV3Adapter(chain: ChainId): VenueAdapter {
           ? s.ask / s.bid
           : 1e9 - Number((liqOf.get(e.pool) ?? 0n) / 10n ** 6n);
         const cur = best.get(e.cand.market);
-        if (!cur || score < cur.score) best.set(e.cand.market, { cand: e.cand, score });
+        if (!cur || score < cur.score) best.set(e.cand.market, { cand: e.cand, pool: e.pool, score });
       }
-      const next = [...best.values()].map(({ cand }) => ({
-        market: cand.market, fee: cand.fee, feeBps: cand.fee / 100,
+      const next = [...best.values()].map(({ cand, pool }) => ({
+        market: cand.market, fee: cand.fee, pool, feeBps: cand.fee / 100,
         base: cand.base, quote: cand.quote,
       }));
       // merge-safe: only replace when discovery succeeded end-to-end (it did if
@@ -187,7 +191,7 @@ export function createUniswapV3Adapter(chain: ChainId): VenueAdapter {
     async quote(ctx: AdapterContext, sizesUsd: readonly number[]): Promise<QuoteRow[]> {
       const client = evmClient(ctx);
       if (!markets.length) return [];
-      type Leg = { m: UniMarket; size: number; side: 'buy' | 'sell'; inHuman: number };
+      type Leg = { m: UniMarket; size: number; side: 'buy' | 'sell'; inHuman: number; amountIn: bigint };
       const legs: Leg[] = [];
       const calls: any[] = [];
       for (const m of markets) {
@@ -197,40 +201,54 @@ export function createUniswapV3Adapter(chain: ChainId): VenueAdapter {
           const quoteIn = ctx.pricer.tokenForUsd(m.quote.tok, size);
           const baseIn = ctx.pricer.tokenForUsd(m.base.tok, size);
           if (quoteIn <= 0 || baseIn <= 0) continue;
-          legs.push({ m, size, side: 'buy', inHuman: quoteIn });
+          legs.push({ m, size, side: 'buy', inHuman: quoteIn, amountIn: BigInt(Math.round(quoteIn * 10 ** m.quote.dec)) });
           calls.push({ address: dep.quoterV2, abi: quoterAbi, functionName: 'quoteExactInputSingle', args: [{ tokenIn: m.quote.addr, tokenOut: m.base.addr, amountIn: BigInt(Math.round(quoteIn * 10 ** m.quote.dec)), fee: m.fee, sqrtPriceLimitX96: 0n }] });
-          legs.push({ m, size, side: 'sell', inHuman: baseIn });
+          legs.push({ m, size, side: 'sell', inHuman: baseIn, amountIn: BigInt(Math.round(baseIn * 10 ** m.base.dec)) });
           calls.push({ address: dep.quoterV2, abi: quoterAbi, functionName: 'quoteExactInputSingle', args: [{ tokenIn: m.base.addr, tokenOut: m.quote.addr, amountIn: BigInt(Math.round(baseIn * 10 ** m.base.dec)), fee: m.fee, sqrtPriceLimitX96: 0n }] });
         }
       }
       if (!calls.length) return [];
       // quoter sims are gas-heavy — keep each aggregate comfortably under call caps
       const qRes = await client.multicall({ contracts: calls, allowFailure: true, batchSize: 4096 });
-      if (reportOutage(ctx, qRes)) return [];
+      // an all-failed round still walks the legs below, so each records its revert
+      reportOutage(ctx, qRes);
 
       const rowByKey = new Map<string, QuoteRow>();
       const ts = Date.now();
       for (let i = 0; i < legs.length; i++) {
         const l = legs[i];
         const r = qRes[i];
-        if (r.status !== 'success') continue; // pool can't serve this leg — stays one-sided/absent
-        const [amountOut] = r.result as readonly [bigint, bigint, number, bigint];
-        if (amountOut === 0n) continue;
+        if (r.status !== 'success') { // pool can't serve this leg — stays one-sided/absent
+          ctx.miss?.({ market: l.m.market, sizeUsd: l.size, side: l.side, status: 'reverted', reason: legFailure(r.error) });
+          continue;
+        }
+        const [amountOut, , , gasEstimate] = r.result as readonly [bigint, bigint, number, bigint];
+        if (amountOut === 0n) {
+          ctx.miss?.({ market: l.m.market, sizeUsd: l.size, side: l.side, status: 'no_quote', reason: 'quoter returned zero output' });
+          continue;
+        }
         const mid = ctx.pricer.pairMid(l.m.market);
         // realized pair-terms price for the leg (quoter output is fee-inclusive)
         const px = l.side === 'buy'
           ? l.inHuman / (Number(amountOut) / 10 ** l.m.base.dec)   // quote in / base out
           : (Number(amountOut) / 10 ** l.m.quote.dec) / l.inHuman; // quote out / base in
         const bps = (px / mid - 1) * 1e4;
-        if (!Number.isFinite(bps) || Math.abs(bps) > PER_SIDE_BAND_BPS) continue; // not a comparable execution
+        if (!Number.isFinite(bps) || Math.abs(bps) > PER_SIDE_BAND_BPS) { // not a comparable execution
+          ctx.miss?.({ market: l.m.market, sizeUsd: l.size, side: l.side, status: 'out_of_band', px, reason: `${Number.isFinite(bps) ? bps.toFixed(0) : '∞'}bps from the reference — outside the ±${PER_SIDE_BAND_BPS}bps sanity band` });
+          continue;
+        }
         const key = `${l.m.market}|${l.size}`;
         let row = rowByKey.get(key);
         if (!row) {
           row = { venueId: meta.id, market: l.m.market, sizeUsd: l.size, bidBps: 0, askBps: 0, bidPx: 0, askPx: 0, spreadBps: 0, filledFull: true, feeBps: l.m.feeBps, ts };
           rowByKey.set(key, row);
         }
-        if (l.side === 'buy') { row.askBps = bps; row.askPx = px; }
-        else { row.bidBps = bps; row.bidPx = px; }
+        if (l.side === 'buy') { row.askBps = bps; row.askPx = px; row.gasAsk = Number(gasEstimate); }
+        else { row.bidBps = bps; row.bidPx = px; row.gasBid = Number(gasEstimate); }
+        ctx.swap?.({
+          market: l.m.market, sizeUsd: l.size, side: l.side, quotedOut: amountOut,
+          leg: { kind: 'v3', pool: l.m.pool, amountIn: l.amountIn, tokenIn: l.side === 'buy' ? l.m.quote.addr : l.m.base.addr, tokenOut: l.side === 'buy' ? l.m.base.addr : l.m.quote.addr },
+        });
       }
       const rows = [...rowByKey.values()];
       for (const row of rows) {

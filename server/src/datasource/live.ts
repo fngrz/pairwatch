@@ -1,16 +1,20 @@
-import { BaseSource } from './index.js';
+import { BaseSource, type TickCapture } from './index.js';
 import {
-  MARKETS, SIZES_USD, ASSETS, CHAINS,
+  MARKETS, SIZES_USD, ASSETS, CHAINS, SIM_DIVERGENCE_BPS, pairsOnChain,
   type ChainId, type DataSourceMode, type MarketState, type QuoteSnapshot, type QuoteRow, type ChainStatus,
+  type SnapshotQuote, type TickChain,
 } from '@shared';
 import { config } from '../config.js';
-import { allChains, type ChainContext } from '../chain/rpc.js';
+import { allChains, pinClient, type ChainContext } from '../chain/rpc.js';
 import { createSolanaContext, type SolanaContext } from '../chain/solana.js';
 import { UsdPricer } from '../pricer.js';
-import { NoteBuffer } from '../notes.js';
+import { NoteBuffer, scrubNote } from '../notes.js';
+import { simDivergenceBps, toSnapshotRows } from '../collector/rows.js';
+import { simulateSwaps, type SwapSimResult } from '../chain/swap-sim.js';
+import { readGasPricing, type GasPricing } from '../chain/gas.js';
 import { annotateCex } from '../util.js';
 import { ADAPTERS, REFERENCES, venueMeta, validateRegistry } from '../venues/registry.js';
-import type { AdapterContext, VenueAdapter } from '../venues/adapter.js';
+import type { AdapterContext, QuoteMiss, SwapIntent, VenueAdapter } from '../venues/adapter.js';
 
 /** Reference-feed starvation lifecycle for the base assets.
  *
@@ -42,6 +46,15 @@ export function checkReferenceStarvation(
     const mins = Math.max(1, Math.round((now - since) / 60_000));
     io.announce(`${a.cex} feed recovered: ${a.cexSymbol} mid is back — ${a.symbol} pairs visible again (hidden for ~${mins}m)`);
   }
+}
+
+/** the human part of an RPC error: viem appends the URL, request body and
+ *  version to its message — none of which belongs in a dashboard overlay. */
+export function briefError(e: unknown): string {
+  const err = e as { shortMessage?: unknown; details?: unknown; message?: unknown };
+  const short = typeof err?.shortMessage === 'string' ? err.shortMessage : String(err?.message ?? e).split('\n')[0];
+  const details = typeof err?.details === 'string' && err.details && !short.includes(err.details) ? ` — ${err.details}` : '';
+  return scrubNote(`${short.replace(/\.$/, '')}${details}`);
 }
 
 /** Consecutive empty quote cycles before a venue is called dark. At the 1s
@@ -82,9 +95,11 @@ export function checkQuoteOutage(
 
 /**
  * LiveDataSource — real chain RPCs (one per tracked chain) + the CEX reference.
- * Execution-only: it polls every adapter's quote() at the quote cadence and
- * serves the merged cross-chain quote matrix. Entirely venue-agnostic: every
- * venue is a registered adapter and the core only ever sees `venueId`.
+ * Its main job is `collectTick`: one block-pinned, reference-frozen snapshot of
+ * every adapter per quarter hour, stored by the collector. With LIVE_STREAM=1
+ * it ALSO polls every adapter's quote() at the 5s cadence and streams the
+ * merged matrix. Entirely venue-agnostic: every venue is a registered adapter
+ * and the core only ever sees `venueId`.
  *
  * A dead chain degrades (its venues emit no rows, an amber note explains why)
  * instead of killing the service; boot fails only when EVERY chain is down.
@@ -180,8 +195,10 @@ export class LiveDataSource extends BaseSource {
       catch (e) { this.note('venue.discovery.failed', `${a.venues()[0]?.name ?? 'venue'} discovery failed: ${(e as Error).message}`, a.venues()[0]?.id); }
     }
 
-    await this.poll().catch(() => undefined);
-    this.scheduleLoop();
+    if (config.liveStream) {
+      await this.poll().catch(() => undefined);
+      this.scheduleLoop();
+    }
     this.rediscoverTimer = setInterval(() => { void this.rediscover(); }, config.rediscoverMs);
   }
 
@@ -232,6 +249,7 @@ export class LiveDataSource extends BaseSource {
   }
   getQuotes(): QuoteSnapshot { return this.quotes; }
 
+  raise(code: Parameters<NoteBuffer['note']>[0], msg: string, venue?: string): void { this.notes.note(code, msg, venue); }
   private note(code: Parameters<NoteBuffer['note']>[0], msg: string, venue?: string): void { this.notes.note(code, msg, venue); }
   private noteOnce(code: Parameters<NoteBuffer['note']>[0], msg: string, venue?: string): void { this.notes.noteOnce(code, msg, venue); }
   private dropNote(code: Parameters<NoteBuffer['note']>[0], msg: string, venue?: string): void { this.notes.drop(code, msg, venue); }
@@ -244,6 +262,244 @@ export class LiveDataSource extends BaseSource {
       this.noteOnce('venue.foreign', `${a.venues()[0]?.name ?? 'adapter'} emitted a quote for foreign venue '${r.venueId}' — dropped`, a.venues()[0]?.id);
       return false;
     });
+  }
+
+  // ── snapshot tick ─────────────────────────────────────────────────────────
+  /** A chain that failed its probe at boot must not stay dark for the life of
+   *  a collector that runs for days: re-probe before each tick and adopt the
+   *  ones that came back. Bounded — a probe still hanging is left to finish in
+   *  the background and is adopted by a later tick. */
+  private reviving = new Set<ChainId>();
+  private async reviveChains(): Promise<void> {
+    const wanted = new Set(ADAPTERS.map((a) => a.chain));
+    const jobs: Promise<void>[] = [];
+    for (const c of allChains()) {
+      if (!wanted.has(c.id) || this.liveChains.includes(c) || this.reviving.has(c.id)) continue;
+      this.reviving.add(c.id);
+      jobs.push((async () => {
+        try {
+          const probe = await c.probe();
+          if (!probe.ok) return;
+          this.liveChains.push(c);
+          this.blockByChain.set(c.id, probe.block);
+          c.onRpcEvent((e) => this.noteOnce(e.code, `[${c.id}] ${e.msg}`));
+          this.note('chain.recovered', `${CHAINS[c.id].name} RPC is serving — its venues are back`);
+          for (const a of ADAPTERS.filter((x) => x.chain === c.id)) await a.discover(this.ctxFor(a)).catch(() => undefined);
+        } finally {
+          this.reviving.delete(c.id);
+        }
+      })());
+    }
+    if (wanted.has('solana') && !this.solanaCtx && !this.reviving.has('solana')) {
+      this.reviving.add('solana');
+      jobs.push((async () => {
+        try {
+          const sol = createSolanaContext();
+          const probe = await sol.probe();
+          if (!probe.ok) return;
+          this.solanaCtx = sol;
+          this.blockByChain.set('solana', probe.block);
+          this.note('chain.recovered', 'Solana RPC is serving — its venues are back');
+        } finally {
+          this.reviving.delete('solana');
+        }
+      })());
+    }
+    if (jobs.length) await Promise.race([Promise.all(jobs), new Promise((r) => setTimeout(r, 15_000))]);
+  }
+
+  /** venues whose simulated swaps currently disagree with their quoter. */
+  private simDiverging = new Set<string>();
+
+  /**
+   * Execute every quoted leg's real swap at the pinned block (chain/swap-sim.ts)
+   * and compare each output with what the quoter promised. Returns the results
+   * keyed for toSnapshotRows; never throws — a simulation that cannot run
+   * leaves the rows on the quoter's gas estimate, and says so.
+   */
+  private async simulateChain(
+    client: import('viem').PublicClient, deadlineAt: number,
+    work: readonly { a: VenueAdapter; swaps: readonly SwapIntent[] }[],
+  ): Promise<Map<VenueAdapter, Map<string, SwapSimResult>>> {
+    const out = new Map<VenueAdapter, Map<string, SwapSimResult>>();
+    const flat = work.flatMap((w) => w.swaps.map((s) => ({ a: w.a, s })));
+    if (!flat.length) return out;
+    let results: SwapSimResult[];
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      results = await Promise.race([
+        simulateSwaps(client, flat.map((f) => f.s.leg)),
+        new Promise<never>((_, rej) => { timer = setTimeout(() => rej(new Error('tick time limit reached')), Math.max(0, deadlineAt - Date.now())); }),
+      ]);
+    } catch (e) {
+      const why = scrubNote((e as Error).message);
+      results = flat.map(() => ({ failure: why }));
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+
+    for (const { a } of work) {
+      const venue = a.venues()[0];
+      if (!venue) continue;
+      const mine = flat.map((f, i) => ({ ...f, r: results[i] })).filter((f) => f.a === a);
+      if (!mine.length) continue;
+      const map = new Map<string, SwapSimResult>();
+      let worst: { bps: number; s: SwapIntent } | undefined;
+      let failure: string | undefined;
+      for (const { s, r } of mine) {
+        map.set([s.market, s.sizeUsd, s.side].join('|'), r);
+        if ('failure' in r) { failure ??= r.failure; continue; }
+        const bps = simDivergenceBps(s.quotedOut, r.out);
+        if (!worst || Math.abs(bps) > Math.abs(worst.bps)) worst = { bps, s };
+      }
+      out.set(a, map);
+      // the quoter and the executed swap should agree to rounding — a gap is
+      // reported, never hidden (and its end is announced, never silent).
+      if (failure) this.noteOnce('venue.sim.unavailable', venue.name + ': some legs could not be simulated (' + failure + ") — their gas falls back to the quoter's estimate", venue.id);
+      if (worst && Math.abs(worst.bps) > SIM_DIVERGENCE_BPS) {
+        if (!this.simDiverging.has(venue.id)) {
+          this.simDiverging.add(venue.id);
+          const leg = worst.s.side + ' ' + worst.s.market + ' at ' + worst.s.sizeUsd + ' USD';
+          this.note('venue.sim.divergence', venue.name + ': the executed swap returns ' + Math.abs(worst.bps).toFixed(2) + 'bps ' + (worst.bps > 0 ? 'LESS' : 'more') + ' than its quoter (' + leg + ") — the stored price is the quoter's", venue.id);
+        }
+      } else if (worst && this.simDiverging.delete(venue.id)) {
+        this.note('venue.sim.recovered', venue.name + ': executed swaps match the quoter again (worst leg ' + Math.abs(worst.bps).toFixed(2) + 'bps)', venue.id);
+      }
+    }
+    return out;
+  }
+
+  /** why a venue is dark, when it (or the core) has said so and has not
+   *  announced a recovery since. */
+  private darkReason(venueId: string): string | undefined {
+    const last = this.notes.list().filter((n) => n.venue === venueId && (n.code === 'venue.quote.unavailable' || n.code === 'venue.quote.recovered')).at(-1);
+    return last?.code === 'venue.quote.unavailable' ? last.msg : undefined;
+  }
+
+  /**
+   * One snapshot of every chain. Two things are read ONCE and shared by every
+   * venue, so rows of one tick are comparable with each other:
+   *
+   *  - the CEX reference: every pair mid (and asset USD price, for sizing) is
+   *    frozen here and handed to adapters as their pricer;
+   *  - each EVM chain's head: the block number read at the start is pinned
+   *    onto the client the chain's adapters get (pinClient), so all their
+   *    multicalls and eth_calls read that one block.
+   *
+   * Jupiter/Rialto are HTTP APIs and cannot be pinned; their rows carry
+   * method 'api_quote' and no block number. The reference is read before any
+   * chain, so a slow venue's price is up to its fetch time newer than the mid
+   * it is measured against (docs/eq-dashboard-plan.md §8: reference timing).
+   */
+  async collectTick(tickTs: number, deadlineAt: number): Promise<TickCapture> {
+    await this.reviveChains();
+
+    const refReadAt = Date.now();
+    const mids = new Map<string, number>(MARKETS.map((m) => [m, REFERENCES.midForPair(m)]));
+    const usd = new Map<string, number>(Object.keys(ASSETS).map((k) => [k, REFERENCES.assetUsd(k)]));
+    const pricer = new UsdPricer((k) => usd.get(k) ?? 0, (m) => mids.get(m) ?? 0);
+
+    const chainIds = [...new Set(ADAPTERS.map((a) => a.chain))];
+    const results = await Promise.all(chainIds.map((id) => this.collectChain(id, tickTs, deadlineAt, pricer, mids)));
+    return { refReadAt, chains: results.map((r) => r.chain), rows: results.flatMap((r) => r.rows) };
+  }
+
+  private async collectChain(
+    id: ChainId, tickTs: number, deadlineAt: number, pricer: UsdPricer, mids: ReadonlyMap<string, number>,
+  ): Promise<{ chain: TickChain; rows: SnapshotQuote[] }> {
+    const adapters = ADAPTERS.filter((a) => a.chain === id);
+    const markets = pairsOnChain(id);
+    const sizes = config.sizesUsd;
+    /** every venue of the chain failed for one shared reason. */
+    const allFailed = (status: TickChain['status'], reason: string, blockNumber: number | null = null, blockTs: number | null = null, rpcCalls: number | null = null) => ({
+      chain: { chain: id, blockNumber, blockTs, status, reason, rpcCalls },
+      rows: adapters.flatMap((a) => a.venues().flatMap((venue) => toSnapshotRows({
+        venue, chain: id, method: a.method ?? 'quoter', markets, sizes, rows: [], misses: [], error: reason, mids, blockNumber: null,
+      }))),
+    });
+
+    const evm = this.liveChains.find((c) => c.id === id);
+    const sol = id === 'solana' ? this.solanaCtx : undefined;
+    if (!evm && !sol) return allFailed('rpc_down', 'RPC down at this tick');
+    const calls0 = evm?.rpcCalls() ?? 0;
+
+    // the head, read ONCE — everything below is pinned to it.
+    let blockNumber: bigint;
+    let blockTs: number | null = null;
+    let gas: GasPricing | undefined;
+    let flatGasUsd: number | undefined;
+    try {
+      if (evm) {
+        blockNumber = await evm.client.getBlockNumber({ cacheTime: 0 });
+        const block = await evm.client.getBlock({ blockNumber }).catch(() => null);
+        blockTs = block ? Number(block.timestamp) * 1000 : null;
+        // gas is priced at the SAME pinned block as the quotes it is added to
+        const nativeUsd = CHAINS[id].nativeSymbol === 'ETH' ? pricer.usdPerToken('WETH') : pricer.usdPerToken(`W${CHAINS[id].nativeSymbol}`);
+        gas = await readGasPricing(pinClient(evm.client, blockNumber), id, block?.baseFeePerGas, nativeUsd).catch(() => undefined);
+        if (gas?.l1Error) this.noteOnce('venue.api.degraded', `[${id}] L1 data fee unreadable (${scrubNote(gas.l1Error)}) — gas is priced without it`);
+      } else {
+        // Solana: the protocol's flat signature fee (5,000 lamports). Priority
+        // fees are market-set and NOT included.
+        flatGasUsd = 5000e-9 * pricer.usdPerToken('WSOL');
+        const slot = await sol!.getSlot();
+        blockNumber = BigInt(slot);
+        blockTs = await sol!.conn().getBlockTime(slot).then((t) => (t ? t * 1000 : null)).catch(() => null);
+      }
+    } catch (e) {
+      return allFailed('rpc_down', `RPC down at this tick (${briefError(e)})`);
+    }
+    this.blockByChain.set(id, Number(blockNumber));
+
+    const failed: string[] = [];
+    const quoted = await Promise.all(adapters.map(async (a) => {
+      const misses: QuoteMiss[] = [];
+      const swaps: SwapIntent[] = [];
+      let rows: QuoteRow[] = [];
+      let error: string | undefined;
+      try {
+        const base = this.ctxFor(a);
+        const ctx: AdapterContext = {
+          ...base, pricer,
+          ...(evm ? { client: pinClient(evm.client, blockNumber) } : {}),
+          snapshot: { tickTs, ...(evm ? { blockNumber } : {}) },
+          miss: (m) => misses.push(m),
+          swap: (s) => swaps.push(s),
+        };
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const timeout = new Promise<never>((_, rej) => {
+          timer = setTimeout(() => rej(new Error('tick time limit reached before this venue answered')), Math.max(0, deadlineAt - Date.now()));
+        });
+        try { rows = this.ownVenues(a, await Promise.race([a.quote(ctx, sizes), timeout])); }
+        finally { if (timer) clearTimeout(timer); }
+      } catch (e) {
+        error = scrubNote((e instanceof Error && e.message) || String(e ?? '') || 'quote failed');
+        failed.push(a.venues()[0]?.name ?? 'venue');
+      }
+      return { a, rows, misses, swaps, error };
+    }));
+
+    // the real swap behind every quoted leg, at the same pinned block
+    const sims = evm ? await this.simulateChain(pinClient(evm.client, blockNumber), deadlineAt, quoted) : new Map<VenueAdapter, Map<string, SwapSimResult>>();
+
+    const perAdapter = quoted.map(({ a, rows, misses, error }) => {
+      const pinned = evm && (a.method ?? 'quoter') === 'quoter' ? Number(blockNumber) : null;
+      return a.venues().flatMap((venue) => toSnapshotRows({
+        venue, chain: id, method: a.method ?? 'quoter', markets, sizes,
+        rows: rows.filter((r) => r.venueId === venue.id), misses, error,
+        darkReason: this.darkReason(venue.id), mids, blockNumber: pinned,
+        gas, sims: sims.get(a), ...(flatGasUsd !== undefined && flatGasUsd > 0 ? { flatGasUsd } : {}),
+      }));
+    });
+
+    return {
+      chain: {
+        chain: id, blockNumber: Number(blockNumber), blockTs,
+        status: failed.length ? 'partial' : 'ok',
+        reason: failed.length ? `no answer from ${failed.join(', ')}` : null,
+        rpcCalls: evm ? evm.rpcCalls() - calls0 : null,
+      },
+      rows: perAdapter.flat(),
+    };
   }
 
   // ── poll loop ─────────────────────────────────────────────────────────────

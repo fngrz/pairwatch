@@ -2,7 +2,7 @@
   "name": "mpamm.wtf",
   "private": true,
   "version": "0.1.0",
-  "description": "Real-time analytics dashboard for propAMMs on Monad \u2014 execution quality vs pair-terms CEX references, volume, markouts, and quote-update gas burn. Venue-agnostic adapter registry.",
+  "description": "Cross-chain execution quality dashboard \u2014 15-minute snapshots of executable cost vs pair-terms CEX references, stored in PostgreSQL. Venue-agnostic adapter registry.",
   "packageManager": "npm@11.6.2",
   "workspaces": [
     "shared",

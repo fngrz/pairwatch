@@ -1,0 +1,162 @@
+import type { Express, Request, Response } from 'express';
+import {
+  CHAINS, MARKETS, PRODUCTS, SIZES_USD, TICK_INTERVAL_MS, marketsForKey, pairsOnChain, venueCells, windowMatrix,
+  type ChainId, type HistoryPoint, type HistoryResponse, type KindFilter, type MatrixResponse, type MetaResponse, type SnapshotResponse, type VenueCell,
+} from '@shared';
+import type { DataSource } from './datasource/index.js';
+import type { SnapshotStore, HistoryRow } from './store/index.js';
+import { config } from './config.js';
+import { venueMeta } from './venues/registry.js';
+
+/**
+ * The dashboard's API — every endpoint reads the snapshot store, so what the
+ * page shows is exactly what a tick stored (never a live recomputation).
+ *
+ *   GET /api/snapshot/latest?market=      the last COMPLETE tick
+ *   GET /api/snapshot?tick=&market=       one complete tick by its clock time
+ *   GET /api/ticks?from=&to=              the complete ticks in a range
+ *   GET /api/history?market=&size=&from=&to=
+ *   GET /api/matrix?market=&window=24h|7d[&kind=][&venues=id,id][&chains=id,id]   median over a window,
+ *       restricted to the listed venues / chains (absent = all)
+ *   GET /api/meta
+ *
+ * `market` is a product id ('ETH' = every ETH pair), an exact pair
+ * ('ETH/USDC'), or absent (= everything). Times are epoch ms or ISO-8601.
+ */
+
+const DAY = 86_400_000;
+/** default / maximum history span — 96 ticks a day adds up. */
+const HISTORY_DEFAULT_MS = 7 * DAY;
+const HISTORY_MAX_MS = 92 * DAY;
+/** the matrix's rolling windows. */
+const WINDOWS: Record<string, number> = { '24h': DAY, '7d': 7 * DAY };
+
+function str(v: unknown): string | undefined {
+  const raw = Array.isArray(v) ? v[0] : v;
+  return typeof raw === 'string' && raw.trim() !== '' ? raw.trim() : undefined;
+}
+/** epoch ms from a query param (ms number or ISO string). */
+function timeParam(v: unknown): number | undefined {
+  const s = str(v);
+  if (s === undefined) return undefined;
+  const n = /^\d+$/.test(s) ? Number(s) : Date.parse(s);
+  return Number.isFinite(n) ? n : undefined;
+}
+
+/** group history rows into one point per tick: chain cost + venue cell cost. */
+export function historyPoints(rows: readonly HistoryRow[]): HistoryPoint[] {
+  const byTick = new Map<number, HistoryRow[]>();
+  for (const r of rows) {
+    const list = byTick.get(r.tickTs);
+    if (list) list.push(r); else byTick.set(r.tickTs, [r]);
+  }
+  const points: HistoryPoint[] = [];
+  for (const [tickTs, tickRows] of [...byTick].sort((a, b) => a[0] - b[0])) {
+    const point: HistoryPoint = { tickTs, chains: {}, venues: {} };
+    const filled = new Map<ChainId, number[]>();
+    for (const c of venueCells(tickRows)) {
+      point.venues[`${c.venueId}|${c.market}`] = c.cellCost;
+      const list = filled.get(c.chain) ?? [];
+      if (c.cellCost != null) list.push(c.cellCost);
+      filled.set(c.chain, list);
+    }
+    for (const [chain, costs] of filled) point.chains[chain] = costs.length ? Math.min(...costs) : null;
+    points.push(point);
+  }
+  return points;
+}
+
+export function registerSnapshotApi(app: Express, source: DataSource, store: SnapshotStore): void {
+  /** a store failure is a 503 with the reason, never an unhandled rejection. */
+  const guard = (fn: (req: Request, res: Response) => Promise<unknown>) => (req: Request, res: Response) => {
+    fn(req, res).catch((e) => res.status(503).json({ error: `snapshot store unavailable: ${(e as Error).message}` }));
+  };
+
+  const snapshotOf = async (tickTs: number | null, marketKey: string | undefined): Promise<SnapshotResponse> => {
+    const tick = tickTs == null ? null : await store.tick(tickTs);
+    if (!tick?.complete) return { tick: null, chains: [], rows: [] };
+    const [chains, rows] = await Promise.all([
+      store.chains(tick.tickTs),
+      store.rows(tick.tickTs, marketKey ? marketsForKey(marketKey) : undefined),
+    ]);
+    return { tick, chains, rows };
+  };
+
+  app.get('/api/snapshot/latest', guard(async (req, res) => {
+    const market = str(req.query.market);
+    if (market && !marketsForKey(market).length) return res.status(400).json({ error: `unknown market '${market}'` });
+    const last = await store.latestCompleteTick();
+    res.json(await snapshotOf(last?.tickTs ?? null, market));
+  }));
+
+  app.get('/api/snapshot', guard(async (req, res) => {
+    const tick = timeParam(req.query.tick);
+    const market = str(req.query.market);
+    if (tick === undefined) return res.status(400).json({ error: 'tick query param required (epoch ms or ISO time)' });
+    if (market && !marketsForKey(market).length) return res.status(400).json({ error: `unknown market '${market}'` });
+    res.json(await snapshotOf(tick, market));
+  }));
+
+  app.get('/api/ticks', guard(async (req, res) => {
+    const to = timeParam(req.query.to) ?? Date.now();
+    const from = Math.max(timeParam(req.query.from) ?? to - HISTORY_DEFAULT_MS, to - HISTORY_MAX_MS);
+    res.json(await store.ticks(from, to));
+  }));
+
+  app.get('/api/history', guard(async (req, res) => {
+    const market = str(req.query.market);
+    const size = Number(str(req.query.size));
+    const markets = marketsForKey(market);
+    if (!market || !markets.length) return res.status(400).json({ error: 'market query param required (product id or pair)' });
+    if (!Number.isFinite(size) || size <= 0) return res.status(400).json({ error: 'size query param required' });
+    const to = timeParam(req.query.to) ?? Date.now();
+    const from = Math.max(timeParam(req.query.from) ?? to - HISTORY_DEFAULT_MS, to - HISTORY_MAX_MS);
+    const rows = await store.history(markets, size, from, to);
+    const body: HistoryResponse = { market, sizeUsd: size, points: historyPoints(rows) };
+    res.json(body);
+  }));
+
+  app.get('/api/matrix', guard(async (req, res) => {
+    const market = str(req.query.market);
+    const markets = marketsForKey(market);
+    if (!market || !markets.length) return res.status(400).json({ error: 'market query param required (product id or pair)' });
+    const span = WINDOWS[str(req.query.window) ?? ''];
+    if (!span) return res.status(400).json({ error: "window query param required: '24h' or '7d'" });
+    const kindParam = str(req.query.kind);
+    const kind: KindFilter = kindParam === 'amm' || kindParam === 'propamm' || kindParam === 'clob' || kindParam === 'vault' ? kindParam : 'all';
+    const last = await store.latestCompleteTick();
+    if (!last) return res.json({ market, from: 0, to: 0, ticks: 0, matrix: {} } satisfies MatrixResponse);
+    // a ROLLING window ending at the last complete snapshot (24h = 96 ticks)
+    const to = last.tickTs, from = to - span + TICK_INTERVAL_MS;
+    const [ticks, rows] = await Promise.all([store.ticks(from, to), store.history(markets, null, from, to)]);
+    const byTick = new Map<number, HistoryRow[]>(ticks.map((t) => [t.tickTs, []]));
+    for (const r of rows) byTick.get(r.tickTs)?.push(r);
+    // the dashboard's Venues / Chains selection: the median is taken over the
+    // best SELECTED venue per snapshot, and chains rank among those shown.
+    const onlyVenues = str(req.query.venues)?.split(',');
+    const onlyChains = str(req.query.chains)?.split(',');
+    const perTick: VenueCell[][] = [...byTick.values()].map((tickRows) => venueCells(tickRows).filter((c) => !onlyVenues || onlyVenues.includes(c.venueId)));
+    const chainIds = [...new Set(venueMeta().filter((v) => v.role === 'venue').map((v) => v.chain).filter((c): c is ChainId => !!c))]
+      .filter((c) => !onlyChains || onlyChains.includes(c));
+    const body: MatrixResponse = { market, from, to, ticks: ticks.length, matrix: windowMatrix(perTick, chainIds, [...SIZES_USD], kind) };
+    res.json(body);
+  }));
+
+  app.get('/api/meta', (_req, res) => {
+    const venues = venueMeta().filter((v) => v.role === 'venue');
+    const chainIds = [...new Set(venues.map((v) => v.chain).filter((c): c is ChainId => !!c))];
+    const covered = new Set(chainIds.flatMap((id) => pairsOnChain(id)));
+    const body: MetaResponse = {
+      source: source.mode,
+      chains: chainIds.map((id) => ({ id, name: CHAINS[id].name })),
+      venues,
+      markets: MARKETS.filter((m) => covered.has(m)),
+      // only products some active chain can quote (BNB has none without BSC)
+      products: PRODUCTS.map((p) => ({ ...p, markets: p.markets.filter((m) => covered.has(m)) })).filter((p) => p.markets.length),
+      sizesUsd: [...SIZES_USD],
+      tickIntervalMs: TICK_INTERVAL_MS,
+      liveStream: config.liveStream,
+    };
+    res.json(body);
+  });
+}

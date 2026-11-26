@@ -6,6 +6,8 @@ import { join } from 'node:path';
 import { WebSocketServer, WebSocket } from 'ws';
 import { STREAM_PATH, type MarketsResponse, type StreamMessage } from '@shared';
 import type { DataSource } from './datasource/index.js';
+import type { SnapshotStore } from './store/index.js';
+import { registerSnapshotApi } from './api.js';
 import { config } from './config.js';
 import { venueMeta } from './venues/registry.js';
 
@@ -25,11 +27,12 @@ export function streamAction(readyState: number, bufferedAmount: number): 'send'
 }
 
 /**
- * Thin transport over a DataSource (docs/architecture.md: API + system shape): REST snapshots + a WS
- * stream. The frontend renders purely off these and never touches the chain,
- * subgraph, or CEX feeds directly.
+ * Thin transport: the snapshot REST API (api.ts — what the dashboard reads,
+ * straight from the store) plus the DataSource's developer telemetry
+ * (/api/markets: state + notes) and, only with LIVE_STREAM=1, the 5-second
+ * quote stream. The frontend never touches the chain or CEX feeds directly.
  */
-export function startServer(source: DataSource): Server {
+export function startServer(source: DataSource, store: SnapshotStore): Server {
   const app = express();
   app.use(cors());
 
@@ -45,10 +48,15 @@ export function startServer(source: DataSource): Server {
     });
   }
 
-  app.get('/api/health', (_req, res) => {
+  app.get('/api/health', async (_req, res) => {
     const chains = source.getState().chains.map((c) => ({ id: c.id, block: c.block }));
-    res.json({ ok: true, source: source.mode, chains });
+    // the store being unreachable must not fail the healthcheck's shape — it
+    // reports null and the dashboard's data-age tile raises the alarm.
+    const last = await store.latestCompleteTick().catch(() => null);
+    res.json({ ok: true, source: source.mode, chains, lastCompleteTick: last ? new Date(last.tickTs).toISOString() : null });
   });
+
+  registerSnapshotApi(app, source, store);
 
   app.get('/api/markets', (_req, res) => {
     const body: MarketsResponse = {

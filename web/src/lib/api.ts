@@ -1,41 +1,21 @@
-import type { MarketsResponse, StreamMessage, QuoteSnapshot } from '@shared';
+import type { HistoryResponse, MatrixResponse, MetaResponse, SnapshotResponse, TickInfo } from '@shared';
 
-export async function fetchMarkets(): Promise<MarketsResponse> {
-  const r = await fetch('/api/markets');
-  if (!r.ok) throw new Error(`/api/markets ${r.status}`);
+/** The dashboard reads ONLY these endpoints — stored 15-minute snapshots. */
+async function get<T>(url: string): Promise<T> {
+  const r = await fetch(url);
+  if (!r.ok) throw new Error(`${url.split('?')[0]} ${r.status}`);
   return r.json();
 }
 
-/** The last ~60s of real quote ticks for one (market, size) — seeds the
- *  Execution chart so it shows real history instead of a flat pre-fill. */
-export async function fetchQuoteHistory(market: string, size: number): Promise<QuoteSnapshot[]> {
-  const r = await fetch(`/api/quotes/history?market=${encodeURIComponent(market)}&size=${size}`);
-  if (!r.ok) throw new Error(`/api/quotes/history ${r.status}`);
-  return r.json();
-}
-
-/** Reconnecting WS to the service stream. Returns a disposer. */
-export function connectStream(
-  onMsg: (m: StreamMessage) => void,
-  onState: (s: 'live' | 'reconnecting') => void,
-): () => void {
-  let ws: WebSocket | undefined;
-  let closed = false;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const url = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/stream`;
-
-  const open = () => {
-    ws = new WebSocket(url);
-    ws.onopen = () => onState('live');
-    ws.onmessage = (e) => { try { onMsg(JSON.parse(e.data) as StreamMessage); } catch { /* ignore */ } };
-    ws.onerror = () => ws?.close();
-    ws.onclose = () => {
-      if (closed) return;
-      onState('reconnecting');
-      timer = setTimeout(open, 1000);
-    };
-  };
-  open();
-
-  return () => { closed = true; if (timer) clearTimeout(timer); ws?.close(); };
-}
+export const fetchMeta = () => get<MetaResponse>('/api/meta');
+/** the last COMPLETE tick, every market. */
+export const fetchLatest = () => get<SnapshotResponse>('/api/snapshot/latest');
+/** one complete tick by its clock time (`tick: null` in the body when absent). */
+export const fetchSnapshot = (tickTs: number) => get<SnapshotResponse>(`/api/snapshot?tick=${tickTs}`);
+export const fetchTicks = (from: number, to: number) => get<TickInfo[]>(`/api/ticks?from=${from}&to=${to}`);
+export const fetchHistory = (market: string, size: number, from: number, to: number) =>
+  get<HistoryResponse>(`/api/history?market=${encodeURIComponent(market)}&size=${size}&from=${from}&to=${to}`);
+/** the chain cost matrix as the median over a rolling window of snapshots. */
+export const fetchMatrix = (market: string, window: '24h' | '7d', venues: string[], chains: string[]) =>
+  // '-' matches no id: an empty selection must not read as "no filter"
+  get<MatrixResponse>(`/api/matrix?market=${encodeURIComponent(market)}&window=${window}&venues=${encodeURIComponent(venues.join(',') || '-')}&chains=${encodeURIComponent(chains.join(',') || '-')}`);

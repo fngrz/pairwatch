@@ -7,13 +7,15 @@
   --pill-border: rgba(23,20,15,0.24); --scroll: rgba(23,20,15,0.22);
   --text-strong: rgb(19,17,9); --text: rgb(27,24,16); --text2: rgb(46,42,33); --text3: rgb(74,69,58); --text4: rgb(92,87,75);
   --dim: rgb(110,105,93); --dim2: rgb(126,120,105); --faint: rgb(138,131,117); --faint2: rgb(181,174,158);
-  --accent: rgb(255,77,0); --accent2: rgb(214,62,0); --accent-fg: rgb(23,19,11);
-  --accent-border: rgba(255,77,0,0.5); --accent-dim: rgba(255,77,0,0.12); --accent-row: rgba(255,77,0,0.05);
+  --accent: #2A2D42; --accent2: #2A2D42; --accent-fg: rgb(255,255,255);
+  --accent-border: rgba(42,45,66,0.5); --accent-dim: rgba(42,45,66,0.12); --accent-row: rgba(42,45,66,0.05);
   --green: rgb(10,133,96); --green-border: rgba(10,133,96,0.55); --green-line: rgba(10,133,96,0.6);
   --red: rgb(201,43,72); --red-border: rgba(201,43,72,0.5); --red-bg: rgba(201,43,72,0.1);
   --amber: rgb(163,101,10); --link: rgb(214,62,0);
   /* extra grays for the React port's finer ladder (no direct design token) */
   --dim3: rgb(132,126,111); --faint3: rgb(198,191,176);
+  /* the pinned filter bar sits on its own gray so it reads as chrome, not content */
+  --filter-bg: #eaeaea;
 }
 /* ===== DARK — unchanged Monad terminal ===== */
 :root[data-theme="dark"] {
@@ -28,6 +30,7 @@
   --red: rgb(242,86,106); --red-border: rgba(242,86,106,0.5); --red-bg: rgba(242,86,106,0.16);
   --amber: rgb(224,163,62); --link: rgb(110,139,255);
   --dim3: rgb(122,124,132); --faint3: rgb(74,76,84);
+  --filter-bg: rgb(10,12,16);
 }
 
 /* Interactive controls are real <button>s (keyboard + assistive tech).

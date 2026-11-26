@@ -68,3 +68,29 @@ export function shortHex(h: string, head = 4, tail = 4): string {
   if (!h || h.includes('…') || h.length <= 2 + head + tail + 1) return h;
   return h.slice(0, 2 + head) + '…' + h.slice(-tail);
 }
+
+/** a cost in bps: one decimal below 100, none above; a true minus sign. */
+export function fmtBps(x: number, signed = false): string {
+  const dp = Math.abs(x) >= 100 ? 0 : Math.abs(x) >= 10 ? 1 : 2;
+  const s = Math.abs(x).toFixed(dp);
+  return (x < 0 ? '−' : signed ? '+' : '') + s;
+}
+
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+/** '25 Nov 16:15' (UTC) — a tick's clock time. */
+export function fmtTick(ts: number): string {
+  const d = new Date(ts);
+  return `${d.getUTCDate()} ${MONTHS[d.getUTCMonth()]} ${String(d.getUTCHours()).padStart(2, '0')}:${String(d.getUTCMinutes()).padStart(2, '0')}`;
+}
+/** '16:15' (UTC). */
+export function fmtHm(ts: number): string {
+  const d = new Date(ts);
+  return `${String(d.getUTCHours()).padStart(2, '0')}:${String(d.getUTCMinutes()).padStart(2, '0')}`;
+}
+/** '12m' / '3h 05m' / '2d 4h'. */
+export function fmtAge(ms: number): string {
+  const m = Math.max(0, Math.floor(ms / 60_000));
+  if (m < 60) return `${m}m`;
+  if (m < 1440) return `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, '0')}m`;
+  return `${Math.floor(m / 1440)}d ${Math.floor((m % 1440) / 60)}h`;
+}

@@ -65,11 +65,30 @@ export const config = {
   binanceTakerBps: num('BINANCE_TAKER_BPS', 2.25),
   quoteIntervalMs: num('QUOTE_INTERVAL_MS', 5000),
 
+  /** PostgreSQL connection for the snapshot store. Required for the live
+   *  source; unused by DATA_SOURCE=sim (which keeps its ticks in memory). */
+  databaseUrl: env.DATABASE_URL ?? '',
+  /** LIVE_STREAM=1 also runs the 5-second quote poller + WS stream. Off by
+   *  default: the dashboard reads 15-minute snapshots, not the stream. */
+  liveStream: env.LIVE_STREAM === '1',
+  /** TICK_ON_BOOT=1 collects the CURRENT quarter hour's tick immediately at
+   *  boot (when it is not stored yet) instead of waiting for the next
+   *  boundary — for development and first runs. */
+  tickOnBoot: env.TICK_ON_BOOT === '1',
+
   sizesUsd: [...SIZES_USD],
 
   /** Periodic re-discovery cadence (ms) — re-runs each adapter's discover() so
    *  mid-run/missed pool state self-heals from its authoritative source. */
   rediscoverMs: num('REDISCOVER_MS', 600_000),
+
+  /** Quote-fidelity verification cadence (ms) for API-quoted venues: how often
+   *  a venue's live quote is re-executed as a full transaction SIMULATION and
+   *  the divergence recorded (venues/verify.ts). 0 disables. */
+  verifyIntervalMs: num('VERIFY_INTERVAL_MS', 600_000),
+  /** Shortfall (bps, simulated fill vs quote) at which a fidelity sample raises
+   *  a warn note. Below it, samples only stamp rows. */
+  verifyWarnBps: num('VERIFY_WARN_BPS', 5),
 } as const;
 
 export type Config = typeof config;

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
-import { C, cornerTL, cornerBR, pill } from '../theme';
+import { C, SANS, cornerTL, cornerBR, pill } from '../theme';
 
 /** Bordered panel with the design's purple corner brackets. */
 export function Panel({ children, style, both = true }: { children: ReactNode; style?: CSSProperties; both?: boolean }) {
@@ -28,6 +28,63 @@ export function PanelHead({ icon, iconColor = C.purple, title, sub, right }: {
       </div>
       {right}
     </div>
+  );
+}
+
+/** Section heading: a real <h2> on its own line + optional right slot. */
+export function SectionHead({ title, right }: { title: string; right?: ReactNode }) {
+  return (
+    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 14, padding: '11px 12px', borderBottom: `1px solid ${C.line2}` }}>
+      <h2 style={{ margin: 0, fontFamily: SANS, fontSize: 16, fontWeight: 600, letterSpacing: '.005em', color: C.text }}>{title}</h2>
+      {right}
+    </div>
+  );
+}
+
+/** "More info" button for a section head: opens a floating overlay under the
+ *  button (it never pushes the section's content down); closes on a click
+ *  anywhere else, on Escape, or on the button again. Children are the lines. */
+export function MoreInfo({ label, children }: { label: string; children: ReactNode }) {
+  const [open, setOpen] = useState(false);
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setOpen(false); };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open]);
+  return (
+    <span style={{ position: 'relative' }}>
+      <button type="button" onClick={() => setOpen(!open)} aria-expanded={open} aria-haspopup="dialog"
+        style={{ fontSize: 10, letterSpacing: '.06em', color: open ? C.text : C.text3, border: '1px solid var(--pill-border)', borderRadius: 4, padding: '3px 9px', cursor: 'pointer', whiteSpace: 'nowrap' }}>
+        ⓘ MORE INFO
+      </button>
+      {open && (
+        <>
+          <div onClick={() => setOpen(false)} style={{ position: 'fixed', inset: 0, zIndex: 60 }} />
+          <div role="dialog" aria-label={label} style={{
+            position: 'absolute', right: 0, top: 'calc(100% + 6px)', width: 'min(440px, calc(100vw - 48px))', zIndex: 61,
+            background: C.panel, border: `1px solid ${C.line}`, borderRadius: 4, padding: '12px 14px', boxShadow: '0 8px 30px rgba(0,0,0,0.2)',
+            fontSize: 10.5, color: C.text3, lineHeight: 1.6, display: 'flex', flexDirection: 'column', gap: 8, textAlign: 'left',
+          }}>{children}</div>
+        </>
+      )}
+    </span>
+  );
+}
+
+/** Chain mark: `public/chains/<chainId>.png` when the file exists, otherwise a
+ *  badge in the chain's line colour carrying its initial — the name is always
+ *  printed beside it, so the mark is decoration, never the only identity. */
+export function ChainLogo({ chain, name, color, size = 18 }: { chain: string; name: string; color: string; size?: number }) {
+  const [missing, setMissing] = useState(false);
+  if (!missing) {
+    return <img src={`/chains/${chain}.png`} alt="" width={size} height={size} onError={() => setMissing(true)} style={{ display: 'block', borderRadius: 4, flex: 'none' }} />;
+  }
+  return (
+    <span aria-hidden style={{
+      width: size, height: size, borderRadius: '50%', background: color, color: '#fff', flex: 'none',
+      display: 'inline-flex', alignItems: 'center', justifyContent: 'center', fontSize: size * 0.55, fontWeight: 700, fontFamily: SANS,
+    }}>{name.charAt(0)}</span>
   );
 }
 
@@ -72,16 +129,18 @@ export interface MultiOpt {
 }
 
 /**
- * Checkbox multi-select dropdown with a "Select all" row. The trigger shows a
+ * Checkbox multi-select dropdown with a "Select all" row and optional quick
+ * picks ("All AMMs") that select exactly a named subset. The trigger shows a
  * compact summary ("All", "3 of 6", or the single selection). Selection state
  * lives with the caller (checked = value is ON).
  */
-export function MultiSelect({ label, options, isOn, onToggle, onSetAll }: {
+export function MultiSelect({ label, options, isOn, onToggle, onSetAll, quick = [] }: {
   label: string;
   options: MultiOpt[];
   isOn: (value: string) => boolean;
   onToggle: (value: string) => void;
   onSetAll: (values: string[], on: boolean) => void;
+  quick?: { label: string; values: string[] }[];
 }) {
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement | null>(null);
@@ -117,7 +176,7 @@ export function MultiSelect({ label, options, isOn, onToggle, onSetAll }: {
       <button type="button" aria-haspopup="listbox" aria-expanded={open} onClick={() => setOpen((o) => !o)} style={{
         display: 'flex', alignItems: 'center', gap: 7, padding: '5px 10px', borderRadius: 4, cursor: 'pointer',
         fontSize: 11, whiteSpace: 'nowrap', border: '1px solid var(--pill-border)', color: C.text,
-        background: 'transparent',
+        background: 'var(--panel)',
       }}>
         <span style={{ fontSize: 9, color: C.faint2, letterSpacing: '.08em' }}>{label}</span>
         <span>{summary}</span>
@@ -133,6 +192,15 @@ export function MultiSelect({ label, options, isOn, onToggle, onSetAll }: {
             onClick={() => onSetAll(enabled.map((o) => o.value), !allOn)}>
             {box(allOn)} Select all
           </button>
+          {quick.map((q) => {
+            const exact = on.length === q.values.length && on.every((o) => q.values.includes(o.value));
+            return (
+              <button key={q.label} type="button" style={{ ...row, fontWeight: 600, color: C.text }}
+                onClick={() => { onSetAll(enabled.map((o) => o.value), false); onSetAll(q.values, true); }}>
+                {box(exact)} {q.label}
+              </button>
+            );
+          })}
           <div style={{ height: 1, background: C.line2, margin: '3px 0' }} />
           {options.map((o) => (
             <button key={o.value} type="button" role="option" aria-selected={!o.disabled && isOn(o.value)}
@@ -148,6 +216,26 @@ export function MultiSelect({ label, options, isOn, onToggle, onSetAll }: {
         </div>
       )}
     </div>
+  );
+}
+
+/** Labelled single-choice dropdown (native select — keyboard and screen-reader
+ *  behaviour for free), styled like the MultiSelect trigger. */
+export function Select({ label, value, options, onChange }: {
+  label: string; value: string; options: { value: string; label: string }[]; onChange: (v: string) => void;
+}) {
+  return (
+    <label style={{
+      display: 'flex', alignItems: 'center', gap: 7, padding: '2px 4px 2px 10px', borderRadius: 4, fontSize: 11,
+      whiteSpace: 'nowrap', border: '1px solid var(--pill-border)', color: C.text, background: 'var(--panel)',
+    }}>
+      <span style={{ fontSize: 9, color: C.faint2, letterSpacing: '.08em' }}>{label}</span>
+      <select value={value} onChange={(e) => onChange(e.target.value)} style={{
+        font: 'inherit', fontSize: 11, fontWeight: 600, color: 'var(--text)', background: 'var(--panel)', border: 'none', padding: '3px 2px', cursor: 'pointer',
+      }}>
+        {options.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
+      </select>
+    </label>
   );
 }
 

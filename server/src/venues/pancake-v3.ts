@@ -2,7 +2,7 @@ import { getAddress, parseAbi } from 'viem';
 import type { ChainId, QuoteRow, VenueMeta } from '@shared';
 import { PAIRS, TOKENS, tokenKeyForDisplay } from '@shared';
 import { evmClient, type VenueAdapter, type AdapterContext } from './adapter.js';
-import { createQuoteOutageReporter } from './quote-health.js';
+import { createQuoteOutageReporter, legFailure } from './quote-health.js';
 
 /**
  * PancakeSwap v3 adapter, parameterized by chain — a Uniswap v3 fork, same
@@ -116,6 +116,9 @@ export function createPancakeV3Adapter(chain: ChainId): VenueAdapter {
         })),
         allowFailure: true,
       });
+      // every lookup FAILED (as opposed to answering "no pool"): that is the RPC,
+      // not the venue — throw so the known markets stand (discover() must merge).
+      if (poolRes.length && poolRes.every((r) => r.status !== 'success')) throw new Error('pool lookup failed on every candidate (RPC unavailable)');
       const existing: Array<{ cand: Cand; pool: `0x${string}` }> = [];
       poolRes.forEach((r, i) => {
         if (r.status !== 'success') return;
@@ -199,31 +202,41 @@ export function createPancakeV3Adapter(chain: ChainId): VenueAdapter {
       if (!calls.length) return [];
       // quoter sims are gas-heavy — keep each aggregate comfortably under call caps
       const qRes = await client.multicall({ contracts: calls, allowFailure: true, batchSize: 4096 });
-      if (reportOutage(ctx, qRes)) return [];
+      // an all-failed round still walks the legs below, so each records its revert
+      reportOutage(ctx, qRes);
 
       const rowByKey = new Map<string, QuoteRow>();
       const ts = Date.now();
       for (let i = 0; i < legs.length; i++) {
         const l = legs[i];
         const r = qRes[i];
-        if (r.status !== 'success') continue; // pool can't serve this leg — stays one-sided/absent
-        const [amountOut] = r.result as readonly [bigint, bigint, number, bigint];
-        if (amountOut === 0n) continue;
+        if (r.status !== 'success') { // pool can't serve this leg — stays one-sided/absent
+          ctx.miss?.({ market: l.m.market, sizeUsd: l.size, side: l.side, status: 'reverted', reason: legFailure(r.error) });
+          continue;
+        }
+        const [amountOut, , , gasEstimate] = r.result as readonly [bigint, bigint, number, bigint];
+        if (amountOut === 0n) {
+          ctx.miss?.({ market: l.m.market, sizeUsd: l.size, side: l.side, status: 'no_quote', reason: 'quoter returned zero output' });
+          continue;
+        }
         const mid = ctx.pricer.pairMid(l.m.market);
         // realized pair-terms price for the leg (quoter output is fee-inclusive)
         const px = l.side === 'buy'
           ? l.inHuman / (Number(amountOut) / 10 ** l.m.base.dec)   // quote in / base out
           : (Number(amountOut) / 10 ** l.m.quote.dec) / l.inHuman; // quote out / base in
         const bps = (px / mid - 1) * 1e4;
-        if (!Number.isFinite(bps) || Math.abs(bps) > PER_SIDE_BAND_BPS) continue; // not a comparable execution
+        if (!Number.isFinite(bps) || Math.abs(bps) > PER_SIDE_BAND_BPS) { // not a comparable execution
+          ctx.miss?.({ market: l.m.market, sizeUsd: l.size, side: l.side, status: 'out_of_band', px, reason: `${Number.isFinite(bps) ? bps.toFixed(0) : '∞'}bps from the reference — outside the ±${PER_SIDE_BAND_BPS}bps sanity band` });
+          continue;
+        }
         const key = `${l.m.market}|${l.size}`;
         let row = rowByKey.get(key);
         if (!row) {
           row = { venueId: meta.id, market: l.m.market, sizeUsd: l.size, bidBps: 0, askBps: 0, bidPx: 0, askPx: 0, spreadBps: 0, filledFull: true, feeBps: l.m.feeBps, ts };
           rowByKey.set(key, row);
         }
-        if (l.side === 'buy') { row.askBps = bps; row.askPx = px; }
-        else { row.bidBps = bps; row.bidPx = px; }
+        if (l.side === 'buy') { row.askBps = bps; row.askPx = px; row.gasAsk = Number(gasEstimate); }
+        else { row.bidBps = bps; row.bidPx = px; row.gasBid = Number(gasEstimate); }
       }
       const rows = [...rowByKey.values()];
       for (const row of rows) {

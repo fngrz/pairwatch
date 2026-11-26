@@ -30,6 +30,12 @@ function revertReason(err: unknown): string | null {
   return m ? m[1].trim() : null;
 }
 
+/** short text for one failed quoter leg — the stored `reason` of a snapshot row. */
+export function legFailure(err: unknown): string {
+  const reason = revertReason(err);
+  return reason ? `quoter reverted: ${reason}` : 'quoter call failed (no revert reason)';
+}
+
 /** One entry of an `allowFailure: true` multicall result. */
 export interface MulticallOutcome { status: 'success' | 'failure'; error?: unknown }
 

@@ -2,11 +2,8 @@ import type { VenueMeta } from '@shared';
 import type { VenueAdapter, ReferenceRegistry } from './adapter.js';
 import { createUniswapV3Adapter } from './uniswap-v3.js';
 import { createUniswapV4Adapter } from './uniswap-v4.js';
-import { createCamelotV3Adapter } from './camelot-v3.js';
 import { createAerodromeAdapter } from './aerodrome.js';
 import { createRialtoAdapter } from './rialto.js';
-import { createPancakeV3Adapter } from './pancake-v3.js';
-import { createCurveAdapter } from './curve.js';
 import { createOrcaJupAdapter } from './orca-jup.js';
 import { createRaydiumJupAdapter } from './raydium-jup.js';
 import { createMeteoraAdapter } from './meteora.js';
@@ -50,7 +47,9 @@ const ALL_ADAPTERS: VenueAdapter[] = [
   createSolFiAdapter(),
   createBisonFiAdapter(),
   createTesseraAdapter(),
-  // BSC — disabled
+  // BNB Chain — out of the v1 comparison (its USDC pools are thin: hundreds
+  // of bps at $1k on 2026-11-25; the chain's depth is in USDT pairs, which are
+  // not registered). Adapters stay on disk for re-enablement.
   // createUniswapV3Adapter('bsc'),
   // createPancakeV3Adapter('bsc'),
   // Solana direct-SDK adapters — replaced by the Jupiter-quoted ones above

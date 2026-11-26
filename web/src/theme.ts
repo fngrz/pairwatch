@@ -37,15 +37,25 @@ export const LOGO_PURPLE = '#836EF9';
  *  venueId has no registry entry yet, so a swatch/line never renders `undefined`. */
 const VENUE_FALLBACK: Record<Theme, string> = { light: '#8A8375', dark: '#B9BCC6' };
 
-/** Per-chain colors for the grouped styling mode (all venues on one chain share
- *  a color; the CEX reference keeps its own gold). Distinct in both themes and
- *  from the Binance gold. */
+/** Per-chain BRAND colours (user decision 2026-11-25), the same in both themes
+ *  and everywhere a chain is shown: the matrix row edge, chart lines, legend
+ *  and dropdown swatches. They are NOT a validated categorical palette —
+ *  Robinhood lime is ~1.1:1 on the light panel and Arbitrum navy ~1.5:1 on the
+ *  dark one — so identity never rests on colour alone: names sit in the
+ *  legend and the hover readout. */
 export const CHAIN_COLORS: Record<string, { light: string; dark: string }> = {
-  arbitrum: { light: '#FF4B4B', dark: '#FF4B4B' }, // red
-  base: { light: '#3c8aff', dark: '#3c8aff' },     // base blue
-  bsc: { light: '#B26A00', dark: '#FFB74D' },      // orange
-  solana: { light: '#9945FF', dark: '#9945FF' },   // solana purple
-  robinhood: { light: '#167057', dark: '#167057' },// robinhood green
+  arbitrum: { light: '#213147', dark: '#213147' },
+  robinhood: { light: '#CCFF00', dark: '#CCFF00' },
+  base: { light: '#0052FF', dark: '#0052FF' },
+  solana: { light: '#A15BE6', dark: '#A15BE6' },
+  bsc: { light: '#B26A00', dark: '#BC7C14' },
+};
+/** Fixed colour per venue CLASS (Explore: one line per class). */
+export const KIND_COLORS: Record<string, { light: string; dark: string }> = {
+  amm: { light: '#2F7BF5', dark: '#3E8BF5' },
+  propamm: { light: '#B26A00', dark: '#BC7C14' },
+  clob: { light: '#0B9E6E', dark: '#12A67A' },
+  vault: { light: '#9945FF', dark: '#9A62F0' },
 };
 export function chainColor(chain: string | undefined, theme: Theme): string {
   return (chain && CHAIN_COLORS[chain]?.[theme]) || VENUE_FALLBACK[theme];
@@ -94,6 +104,22 @@ export const CH: Record<Theme, { grid: string; grid2: string; label: string; lab
 export function hexA(hex: string, a: number): string {
   const n = parseInt(hex.slice(1), 16);
   return `rgba(${(n >> 16) & 255},${(n >> 8) & 255},${n & 255},${a})`;
+}
+
+/**
+ * Shade for one value by its RANK in a set (lower cost = better = rank 1):
+ * the best is full green, the worst full red, the one in the middle neutral,
+ * and the others step toward whichever end they are nearer. Rank-based on
+ * purpose — a single far-off value must not wash everyone else into one
+ * colour. Ties share a rank and so a shade. With one value there is nothing to
+ * compare against: no colour.
+ */
+export function rankShade(rank: number, of: number): string {
+  if (of < 2) return 'transparent';
+  const t = (rank - 1) / (of - 1); // 0 = best … 1 = worst
+  const strength = Math.round(Math.abs(1 - 2 * t) * 38);
+  if (strength === 0) return 'transparent';
+  return `color-mix(in srgb, var(${t < 0.5 ? '--green' : '--red'}) ${strength}%, transparent)`;
 }
 
 /** Decorative accent corner brackets used on every panel. */

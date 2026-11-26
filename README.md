@@ -1,39 +1,43 @@
-# pairwatch — cross-chain execution monitor
+# pairwatch — cross-chain execution quality dashboard
 
-A real-time tracker of key trading pairs across chains and venues: live
-bid/ask/spread comparison for the same product on **Arbitrum, Base and BNB
-Chain**, benchmarked against a **Binance (VIP9 taker)** reference expressed in
-each pair's own terms. Fork of [mpamm.wtf](https://github.com/haythemsellami/mpamm.wtf)
-(the Monad propAMM execution monitor), re-cored for multi-chain.
+Every quarter hour UTC, pairwatch snapshots what it would cost to buy and sell
+the same product on **Arbitrum One, Robinhood Chain, Base and Solana** at eight
+sizes ($10 → $100k), in bps against a **Binance** reference mid expressed in
+each pair's own terms, and stores it in PostgreSQL. The dashboard shows where
+each Arbitrum chain stands against the others at the last complete snapshot.
+Fork of [mpamm.wtf](https://github.com/haythemsellami/mpamm.wtf).
 
 ```
-┌──────── per-chain RPCs (Arbitrum · Base · BSC) ────────┐   Binance WS
-│  Multicall3 eth_call quotes (venue quoter contracts)   │   depth + crosses
-└──────────────────────────┬─────────────────────────────┘        │
-                    ┌──────▼──────────────────────────────────────▼──┐
-                    │  server/ — per-chain quote poller, reference    │
-                    │  registry (pair-terms conversion), REST + WS    │
-                    └──────┬─────────────────────────────────────────┘
-                    ┌──────▼──────┐
-                    │    web/     │  Execution comparison: chain filter,
-                    └─────────────┘  quote bands, depth ladder, rolling stats
+ per-chain RPCs (one pinned block per chain per tick)      Binance WS
+ quoter eth_calls · Jupiter / Rialto quote APIs            mids frozen per tick
+            └──────────────┬─────────────────────────────────────┘
+                    ┌──────▼──────────────────────────────┐
+                    │ server/ — 15-min snapshot collector │──► PostgreSQL
+                    │ REST: /api/snapshot · /api/history   │◄──  (ticks, quotes)
+                    └──────┬──────────────────────────────┘
+                    ┌──────▼──────┐  one page: chain × size matrix (last
+                    │    web/     │  snapshot / 24h / 7d median), cost through
+                    └─────────────┘  time, cost against size, venue table
 ```
 
-Tracked pairs: ETH/USDC (all chains), WBTC/USDC (Arbitrum), cbBTC/USDC (Base),
-BTCB/USDC (BSC), BNB/USDC (BSC). Different wrappers of one asset are distinct
-markets so each gets its own honest reference basis (WBTCBTC live basis for
-WBTC; parity with a caveat for cbBTC/BTCB).
+Chains are compared per base asset: ETH (ETH/USDC, and ETH/USDG on Robinhood
+Chain), BTC (WBTC on Arbitrum, cbBTC on Base), SOL. Each venue is measured
+against the reference of the pair it actually trades.
 
 ## Quick start
 
 ```bash
 npm install
-npm run dev          # backend (live) on :8787 + Vite on :5173 → open http://localhost:5173
+brew install postgresql@17 && brew services start postgresql@17 && createdb pairwatch
+echo 'DATABASE_URL=postgres://localhost/pairwatch' >> .env
+TICK_ON_BOOT=1 npm run dev   # backend (live) on :8787 + Vite on :5173 → http://localhost:5173
 ```
 
-The backend runs **live** by default against the keyless public RPCs — fine for
-dev, rate-limited for production (set `RPC_HTTP_URL_<CHAIN>` in `.env`, see
-`.env.example`). To run fully offline against the deterministic simulator:
+The backend runs **live** by default and needs `DATABASE_URL` (the schema is
+applied at boot). Without `TICK_ON_BOOT=1` the first snapshot is stored at the
+next quarter hour. RPCs default to keyless public endpoints — set
+`ALCHEMY_API_KEY` or `RPC_HTTP_URL_<CHAIN>` in `.env` (see `.env.example`).
+To run fully offline with fabricated history and no database:
 
 ```bash
 DATA_SOURCE=sim npm run dev
@@ -47,16 +51,17 @@ the tests · `npm run build` builds the frontend.
 Every venue is a composable adapter: one file + one registry line
 (`server/src/venues/`). An adapter declares its chain, discovers its pools for
 the registered pairs, and answers `quote(sizesUsd)` with executable bid/ask
-rows in bps vs the pair's CEX reference mid. See
+rows in bps vs the pair's CEX reference mid. See `AGENTS.md` and
 `server/src/venues/uniswap-v3.ts` for the reference implementation and
 [docs/adapters.md](docs/adapters.md) for the (upstream, partially stale)
 walkthrough.
 
 ## Scope
 
-Execution-only for now: live quotes and depth comparison. The upstream fills
-tape / volume / markouts / leaderboard machinery was removed in this fork's
-history and can be reintroduced per-chain later.
+Quotes plus simulated execution: prices come from on-chain quoters and venue
+APIs, and on EVM chains each quoted swap is also executed in a simulation at the
+tick's block for its gas, which is always included in the cost. No observed
+fills, MEV, or RFQ/intent venues; Solana gas is the flat signature fee.
 
 ## License
 

@@ -1,5 +1,13 @@
 import { EventEmitter } from 'node:events';
-import type { DataSourceMode, MarketState, QuoteSnapshot, StreamMessage } from '@shared';
+import type { DataSourceMode, MarketState, NoteCode, QuoteSnapshot, SnapshotQuote, StreamMessage, TickChain } from '@shared';
+
+/** What one snapshot tick captured — stored verbatim by the collector. */
+export interface TickCapture {
+  /** when the CEX reference mids were frozen. */
+  refReadAt: number;
+  chains: TickChain[];
+  rows: SnapshotQuote[];
+}
 
 /**
  * A DataSource produces the entire dashboard data model and streams updates.
@@ -15,6 +23,12 @@ export interface DataSource {
   /** The last ~60s of REAL quote ticks for one (market, size) — seeds the
    *  Execution chart so it never fabricates history (flat pre-fill). */
   quoteHistory(market: string, size: number): QuoteSnapshot[];
+  /** One snapshot of every chain for the tick at `tickTs`. Must resolve by
+   *  `deadlineAt` — a chain or venue that has not answered by then is recorded
+   *  as a failure with the reason, never awaited further. */
+  collectTick(tickTs: number, deadlineAt: number): Promise<TickCapture>;
+  /** raise a developer-facing note (state.notes + stdout). */
+  raise(code: NoteCode, msg: string, venue?: string): void;
   on(ev: 'message', cb: (m: StreamMessage) => void): this;
   off(ev: 'message', cb: (m: StreamMessage) => void): this;
 }
@@ -29,6 +43,8 @@ export abstract class BaseSource extends EventEmitter implements DataSource {
   abstract stop(): void;
   abstract getState(): MarketState;
   abstract getQuotes(): QuoteSnapshot;
+  abstract collectTick(tickTs: number, deadlineAt: number): Promise<TickCapture>;
+  abstract raise(code: NoteCode, msg: string, venue?: string): void;
 
   /** Rolling ring of the last QUOTE_HISTORY_N broadcast quote matrices — recorded
    *  at the emitMsg choke point so live + sim get it identically for free. */
