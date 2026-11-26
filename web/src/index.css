@@ -53,11 +53,21 @@ button:focus-visible, a:focus-visible {
   border-radius: 4px;
 }
 
+/* Manhattan UI (SIL OFL, licence beside the file): one self-hosted variable
+   font for the whole app — weight 100–900, slant 0 to −12. Its figures are
+   proportional by default; #root turns on `tnum` so number columns line up. */
+@font-face {
+  font-family: 'Manhattan UI';
+  src: url('/fonts/ManhattanUI.woff2') format('woff2');
+  font-weight: 100 900;
+  font-style: oblique 0deg 12deg;
+  font-display: swap;
+}
 html, body { margin: 0; background: var(--bg); }
 #root {
   background: var(--bg);
   min-height: 100vh;
-  font-family: 'JetBrains Mono', 'SF Mono', monospace;
+  font-family: 'Manhattan UI', system-ui, -apple-system, 'Segoe UI', sans-serif;
   color: var(--text);
   font-feature-settings: 'tnum' 1;
   padding-bottom: 40px;

@@ -24,8 +24,10 @@ export const C = {
   green: 'var(--green)', red: 'var(--red)', amber: 'var(--amber)', link: 'var(--link)',
 } as const;
 
-export const MONO = "'JetBrains Mono','SF Mono',monospace";
-export const SANS = "'Space Grotesk',sans-serif";
+/** One family for everything (Manhattan UI, self-hosted — see index.css).
+ *  MONO and SANS are kept as names so call sites need no change. */
+export const SANS = "'Manhattan UI',system-ui,-apple-system,'Segoe UI',sans-serif";
+export const MONO = SANS;
 
 /** Official Monad logomark fill — the brand kit's logo SVGs ship #836EF9
  *  (monad.xyz/brand-and-media-kit; #6E54FF is the palette-primary swatch, kept
@@ -120,6 +122,14 @@ export function rankShade(rank: number, of: number): string {
   const strength = Math.round(Math.abs(1 - 2 * t) * 38);
   if (strength === 0) return 'transparent';
   return `color-mix(in srgb, var(${t < 0.5 ? '--green' : '--red'}) ${strength}%, transparent)`;
+}
+
+/** Rank badge colours for the chain matrix: best green, worst red, everything
+ *  between amber. The badge always prints the rank, so colour is a second cue. */
+export function rankBadge(rank: number, of: number): { background: string; color: string } {
+  if (rank <= 1) return { background: 'var(--green)', color: '#fff' };
+  if (rank >= of) return { background: 'var(--red)', color: '#fff' };
+  return { background: '#FBE7A1', color: '#17130B' };
 }
 
 /** Decorative accent corner brackets used on every panel. */
