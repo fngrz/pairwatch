@@ -36,14 +36,16 @@ interface Props {
   empty?: string;
 }
 
-const M = { l: 46, r: 14, t: 12, b: 24 };
+const M = { l: 40, r: 14, t: 18, b: 28 };
 const fmtY = (v: number): string => (Math.abs(v) >= 100 ? v.toFixed(0) : Math.abs(v) >= 10 ? v.toFixed(1) : v.toFixed(2)).replace('-', '−');
 
 function niceTicks(lo: number, hi: number, n = 5): number[] {
   const span = hi - lo || 1;
   const raw = span / n;
   const mag = 10 ** Math.floor(Math.log10(raw));
-  const step = [1, 2, 2.5, 5, 10].map((m) => m * mag).find((s) => s >= raw) ?? raw;
+  let step = [1, 2, 5, 10].map((m) => m * mag).find((s) => s >= raw) ?? raw;
+  // whole-number gridlines whenever the range allows: the axis prints no decimals
+  if (span >= 3) step = Math.max(1, Math.round(step));
   const out: number[] = [];
   for (let v = Math.ceil(lo / step) * step; v <= hi + step * 1e-9; v += step) out.push(Math.abs(v) < step * 1e-9 ? 0 : v);
   return out;
@@ -105,6 +107,8 @@ export function LineChart({ series, xScale, xFmt, xTitle, xTicks, height = 300, 
   };
   const ty = (y: number): number => M.t + (1 - (y - lo) / (hi - lo)) * ph;
   const yTicks = niceTicks(lo, hi);
+  const wholeY = yTicks.every((v) => Number.isInteger(v));
+  const axisY = (v: number): string => (wholeY ? String(v).replace('-', '−') : fmtY(v));
   const ticksX = xTicks ?? (xs.length <= 8 ? xs : Array.from({ length: 6 }, (_, i) => xs[Math.round((i * (xs.length - 1)) / 5)]));
 
   // paths with gaps at nulls
@@ -142,14 +146,14 @@ export function LineChart({ series, xScale, xFmt, xTitle, xTicks, height = 300, 
           {yTicks.map((v) => (
             <g key={v}>
               <line x1={M.l} x2={M.l + pw} y1={ty(v)} y2={ty(v)} stroke={v === 0 ? 'var(--border)' : 'var(--border-soft)'} />
-              <text x={M.l - 6} y={ty(v) + 3} textAnchor="end" fontSize={9} fill="var(--dim2)">{fmtY(v)}</text>
+              <text x={M.l - 6} y={ty(v) + 4} textAnchor="end" fontSize={11} fill="var(--dim)">{axisY(v)}</text>
             </g>
           ))}
           {ticksX.map((x) => (
-            <text key={x} x={tx(x)} y={height - 7} textAnchor="middle" fontSize={9} fill="var(--dim2)">{xFmt(x)}</text>
+            <text key={x} x={tx(x)} y={height - 8} textAnchor={x === x1 && x1 !== x0 ? 'end' : x === x0 && x1 !== x0 ? 'start' : 'middle'} fontSize={11} fill="var(--dim)">{xFmt(x)}</text>
           ))}
-          <text x={M.l - 6} y={M.t - 2} textAnchor="end" fontSize={8} fill="var(--faint)">bps</text>
-          {model.clipped && <text x={M.l + 4} y={M.t + 8} fontSize={8} fill="var(--faint)">↑ values above {fmtY(hi)} bps run off the top — hover for the number</text>}
+          <text x={M.l - 6} y={M.t - 4} textAnchor="end" fontSize={10} fill="var(--dim2)">bps</text>
+          {model.clipped && <text x={M.l + 4} y={M.t + 9} fontSize={10} fill="var(--dim2)">↑ values above {fmtY(hi)} bps run off the top — hover for the number</text>}
           {hoverX != null && <line x1={tipLeft} x2={tipLeft} y1={M.t} y2={M.t + ph} stroke="var(--border)" />}
           <g clipPath={`url(#${clipId})`}>
             {paths.map(({ s, d, pts }) => (
@@ -166,7 +170,7 @@ export function LineChart({ series, xScale, xFmt, xTitle, xTicks, height = 300, 
           <div style={{
             position: 'absolute', top: M.t, pointerEvents: 'none', zIndex: 5,
             ...(tipLeft > w / 2 ? { right: w - tipLeft + 10 } : { left: tipLeft + 10 }),
-            background: C.panel, border: `1px solid ${C.line}`, borderRadius: 4, padding: '7px 9px', fontSize: 10,
+            background: C.panel, border: `1px solid ${C.line}`, borderRadius: 4, padding: '8px 10px', fontSize: 11.5,
             boxShadow: '0 6px 24px rgba(0,0,0,0.18)', whiteSpace: 'nowrap',
           }}>
             <div style={{ color: C.text, fontWeight: 600, marginBottom: 4 }}>{(xTitle ?? xFmt)(hoverX)}</div>
@@ -180,7 +184,7 @@ export function LineChart({ series, xScale, xFmt, xTitle, xTicks, height = 300, 
           </div>
         )}
       </div>
-      <div style={{ flex: '0 0 178px', display: 'flex', flexDirection: 'column', gap: 5, padding: `${M.t}px 12px 8px 6px`, fontSize: 10, color: C.text3 }}>
+      <div style={{ flex: '0 0 200px', display: 'flex', flexDirection: 'column', gap: 7, padding: `${M.t}px 12px 8px 6px`, fontSize: 12, color: C.text3 }}>
         {series.map((s) => (
           <span key={s.id} onMouseEnter={() => setHot(s.id)} onMouseLeave={() => setHot(null)}
             style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'default', whiteSpace: 'nowrap', color: hot === s.id ? C.text : C.text3 }}>

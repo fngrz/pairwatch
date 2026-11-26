@@ -4,7 +4,7 @@ import {
   type ChainCell, type ChainMatrix, type HistoryResponse, type MatrixResponse, type VenueCell,
 } from '@shared';
 import { useDashboard, ARB_CHAINS, VIEW_LABEL, type ViewMode } from '../store';
-import { C, KIND_LABEL, chainColor, rankBadge, rankShade } from '../theme';
+import { C, KIND_LABEL, chainColor, rankShade } from '../theme';
 import { Panel, SectionHead, MoreInfo, ChainLogo, MultiSelect, Select, PAGE_PAD } from '../components/ui';
 import { LineChart, type ChartSeries } from '../components/LineChart';
 import { fetchHistory, fetchMatrix } from '../lib/api';
@@ -25,6 +25,27 @@ import { fmtBps, fmtHm, fmtTick, sizeLabel } from '../lib/format';
  */
 
 const DAY = 86_400_000;
+/** the page's content column; wider tables scroll sideways inside their panel. */
+const CONTENT_MAX = 960;
+
+/** x ticks for the time chart: evenly spaced back from the last snapshot, on a
+ *  step that is a whole number of 15-minute snapshots and leaves ≤ 7 labels. */
+const AGO_STEPS = [15, 30, 60, 120, 180, 240, 360, 720, 1440, 2880].map((m) => m * 60_000);
+function agoTicks(from: number, to: number): number[] {
+  const step = AGO_STEPS.find((s) => (to - from) / s <= 6) ?? AGO_STEPS[AGO_STEPS.length - 1];
+  const out: number[] = [];
+  for (let t = to; t >= from; t -= step) out.push(t);
+  return out.reverse();
+}
+/** "now", "45m ago", "6h ago", "1h 30m ago"; whole days read "3d ago" only
+ *  when the axis spans more than a day (so a 24h axis starts at "24h ago"). */
+function agoLabel(ms: number, days = false): string {
+  const m = Math.round(ms / 60_000);
+  if (m <= 0) return 'now';
+  if (m < 60) return `${m}m ago`;
+  if (days && m % 1440 === 0) return `${m / 1440}d ago`;
+  return m % 60 === 0 ? `${m / 60}h ago` : `${Math.floor(m / 60)}h ${m % 60}m ago`;
+}
 const VIEWS: ViewMode[] = ['last', '24h', '7d'];
 const KIND_DASH: Record<string, string | undefined> = { propamm: '6 4', clob: '2 3', vault: '8 3 2 3' };
 
@@ -147,16 +168,26 @@ export function DashboardTab() {
     return <div style={{ padding: 40, fontSize: 11, color: d.error ? C.red : C.faint }}>{d.error ? `Cannot reach the API — ${d.error}` : 'loading…'}</div>;
   }
 
-  /** chains ranked in a size column — the badge colour needs to know the worst rank. */
-  const rankedIn = (s: number): number => (matrix ? selChains.filter((c) => matrix[c]?.[s]?.rank != null).length : 0);
-  /** the selected size column is tinted top to bottom; cells carry no rank colour. */
-  const colBg = (s: number): string => (s === size ? 'var(--accent-dim)' : 'transparent');
+  /** the worst rank present in a size column (ties share a rank, so it is not the chain count). */
+  const worstRank = (s: number): number => (matrix ? Math.max(0, ...selChains.map((c) => matrix[c]?.[s]?.rank ?? 0)) : 0);
+  /** the selected size column is tinted top to bottom. */
+  const colBg = (s: number): string => (s === size ? 'var(--col-bg)' : 'transparent');
+  /** only the two ends are filled — best green, worst red, flat — so it reads
+   *  the same with 3 chains or 12; a fill wins over the selected column's tint. */
+  const cellBg = (cell: ChainCell, s: number): string => {
+    const worst = worstRank(s);
+    const sel = s === size ? '-sel' : '';
+    const fill = cell.rank == null || worst < 2 ? null : cell.rank === 1 ? `var(--best-bg${sel})` : cell.rank === worst ? `var(--worst-bg${sel})` : null;
+    return fill ?? colBg(s);
+  };
   const showTip = (e: React.MouseEvent | React.FocusEvent, lines: string[]) => {
     const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
     setTip({ x: r.left + r.width / 2, y: r.bottom + 6, lines });
   };
 
-  const span = hist?.points.length ? hist.points[hist.points.length - 1].tickTs - hist.points[0].tickTs : 0;
+  const histFrom = hist?.points.length ? hist.points[0].tickTs : null;
+  const histTo = hist?.points.length ? hist.points[hist.points.length - 1].tickTs : null;
+  const longAxis = histFrom != null && histTo != null && histTo - histFrom > DAY;
   const selText = shown.length === venueKeys.length ? 'all venues' : `${shown.length} of ${venueKeys.length} venues selected`;
   const viewNote = d.view === 'last'
     ? (tick ? `snapshot ${fmtTick(tick.tickTs)} UTC` : 'no snapshot yet')
@@ -166,7 +197,7 @@ export function DashboardTab() {
   const num = { ...td, textAlign: 'right' as const };
 
   return (
-    <div style={{ padding: `14px ${PAGE_PAD}px 0`, display: 'flex', flexDirection: 'column', gap: 12 }}>
+    <div style={{ padding: `14px ${PAGE_PAD}px 0`, display: 'flex', flexDirection: 'column', gap: 12, maxWidth: CONTENT_MAX, margin: '0 auto', boxSizing: 'content-box' }}>
       {/* ── the one filter bar ── */}
       <Panel style={{ padding: '9px 12px', position: 'sticky', top: 42, zIndex: 40, background: 'var(--filter-bg)' }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 14, flexWrap: 'wrap' }}>
@@ -185,12 +216,12 @@ export function DashboardTab() {
         <SectionHead title="Chain Overview" right={
           <MoreInfo label="About the chain overview">
             <div style={{ color: C.text }}>{product.label} · best venue per chain, {selText} · {viewNote}</div>
-            <div>Each cell is the chain's best venue cost in bps from the CEX reference mid, gas included; under it, the distance from the best chain in the column; beside it, the rank (#). Lower is better.</div>
+            <div>Each cell is the chain's best venue cost in bps from the CEX reference mid, gas included; under it, the distance from the best chain in the column. Lower is better.</div>
             {d.view !== 'last' && <div>Median views take each snapshot's best-venue cost and show the middle one; n/N is how many of the window's snapshots the chain filled that size in — under half and the cell stays empty.</div>}
-            <div>The rank badge is coloured inside a column: best green, worst red, the ones between amber. The shaded column is the selected size. An empty cell has no value — hover it for the reason.</div>
+            <div>Inside a column the best chain's cell is green and the worst chain's is red; the ones between have no fill. The red figure under a cost is its distance from the best chain. The shaded column is the selected size. An empty cell has no value — hover it for the reason.</div>
           </MoreInfo>} />
         <div style={{ overflowX: 'auto' }}>
-          <table style={{ borderCollapse: 'collapse', width: '100%', minWidth: 1040, fontSize: 11 }}>
+          <table style={{ borderCollapse: 'collapse', width: '100%', minWidth: 920, fontSize: 11 }}>
             <thead>
               <tr>
                 <th style={{ textAlign: 'left', padding: '8px 12px', fontSize: 9, letterSpacing: '.08em', color: C.faint2, fontWeight: 400 }}>CHAIN</th>
@@ -227,16 +258,11 @@ export function DashboardTab() {
                         <button type="button" onClick={() => d.set('size', s)}
                           aria-label={`${d.chainName(c)} ${sizeLabel(s)}: ${fmtBps(cell.cost)} bps, rank ${cell.rank}`}
                           onMouseEnter={(e) => showTip(e, lines)} onMouseLeave={() => setTip(null)} onFocus={(e) => showTip(e, lines)} onBlur={() => setTip(null)}
-                          style={{ display: 'block', width: '100%', height: 46, padding: '5px 10px', textAlign: 'right', cursor: 'pointer', background: colBg(s) }}>
-                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: 6 }}>
-                            <span style={{ fontSize: 9, fontWeight: 600, borderRadius: 3, padding: '1px 4px', ...(cell.rank == null ? {} : rankBadge(cell.rank, rankedIn(s))) }}>#{cell.rank}</span>
-                            <span style={{ fontSize: 13, fontWeight: 600, color: C.textStrong }}>{fmtBps(cell.cost)}</span>
-                          </div>
-                          <div style={{ display: 'flex', justifyContent: 'space-between', gap: 6, fontSize: 9, color: C.text3, marginTop: 2, whiteSpace: 'nowrap' }}>
-                            <span />
-                            <span title={cell.total != null ? 'snapshots in which the chain filled this size / snapshots in the window' : undefined}>
-                              {cell.total != null ? `${cell.filled}/${cell.total} · ` : ''}{cell.deltaBest ? `+${fmtBps(cell.deltaBest)}` : 'best'}
-                            </span>
+                          style={{ display: 'block', width: '100%', height: 46, padding: '5px 10px', textAlign: 'right', cursor: 'pointer', background: cellBg(cell, s) }}>
+                          <div style={{ fontSize: 13, fontWeight: 600, color: C.textStrong }}>{fmtBps(cell.cost)}</div>
+                          <div style={{ fontSize: 9, color: C.text3, marginTop: 2, whiteSpace: 'nowrap' }}>
+                            {cell.total != null && <span title="snapshots in which the chain filled this size / snapshots in the window">{cell.filled}/{cell.total}{cell.deltaBest ? ' · ' : ''}</span>}
+                            {cell.deltaBest ? <span style={{ color: C.red, fontWeight: 600 }}>+{fmtBps(cell.deltaBest)}</span> : null}
                           </div>
                         </button>
                       </td>
@@ -259,7 +285,8 @@ export function DashboardTab() {
           </MoreInfo>} />
         <div style={{ padding: '12px 0 6px' }}>
           <LineChart series={timeSeries} xScale="time" focus height={320}
-            xFmt={(x) => (span > 2 * DAY ? fmtTick(x).slice(0, -6) : fmtHm(x))} xTitle={(x) => `snapshot ${fmtTick(x)} UTC`}
+            xTicks={histTo != null && histFrom != null ? agoTicks(histFrom, histTo) : undefined}
+            xFmt={(x) => agoLabel((histTo ?? x) - x, longAxis)} xTitle={(x) => `${agoLabel((histTo ?? x) - x, longAxis)} · snapshot ${fmtTick(x)} UTC`}
             empty={histErr ? `history unavailable — ${histErr}` : !hist ? 'loading…' : shown.length ? 'no selected venue fills this size in the range' : 'no venue selected'} />
         </div>
       </Panel>

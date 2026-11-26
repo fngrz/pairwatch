@@ -124,14 +124,6 @@ export function rankShade(rank: number, of: number): string {
   return `color-mix(in srgb, var(${t < 0.5 ? '--green' : '--red'}) ${strength}%, transparent)`;
 }
 
-/** Rank badge colours for the chain matrix: best green, worst red, everything
- *  between amber. The badge always prints the rank, so colour is a second cue. */
-export function rankBadge(rank: number, of: number): { background: string; color: string } {
-  if (rank <= 1) return { background: 'var(--green)', color: '#fff' };
-  if (rank >= of) return { background: 'var(--red)', color: '#fff' };
-  return { background: '#FBE7A1', color: '#17130B' };
-}
-
 /** Decorative accent corner brackets used on every panel. */
 export const cornerTL: CSSProperties = {
   position: 'absolute', top: -1, left: -1, width: 8, height: 8,

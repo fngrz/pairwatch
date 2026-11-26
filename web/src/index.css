@@ -16,6 +16,10 @@
   --dim3: rgb(132,126,111); --faint3: rgb(198,191,176);
   /* the pinned filter bar sits on its own gray so it reads as chrome, not content */
   --filter-bg: #eaeaea;
+  /* chain matrix: flat fills for a size column's best and worst chain */
+  --best-bg: #EAFFF3; --worst-bg: #FFECEC; --col-bg: #E4E6EA;
+  /* the same two fills inside the selected (highlighted) size column */
+  --best-bg-sel: #E8F7F0; --worst-bg-sel: #F7EAEC;
 }
 /* ===== DARK — unchanged Monad terminal ===== */
 :root[data-theme="dark"] {
@@ -31,6 +35,8 @@
   --amber: rgb(224,163,62); --link: rgb(110,139,255);
   --dim3: rgb(122,124,132); --faint3: rgb(74,76,84);
   --filter-bg: rgb(10,12,16);
+  --best-bg: rgba(53,208,160,0.14); --worst-bg: rgba(242,86,106,0.16); --col-bg: rgba(255,255,255,0.05);
+  --best-bg-sel: rgba(53,208,160,0.2); --worst-bg-sel: rgba(242,86,106,0.22);
 }
 
 /* Interactive controls are real <button>s (keyboard + assistive tech).
