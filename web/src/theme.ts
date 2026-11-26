@@ -42,12 +42,12 @@ const VENUE_FALLBACK: Record<Theme, string> = { light: '#8A8375', dark: '#B9BCC6
 /** Per-chain BRAND colours (user decision 2026-11-25), the same in both themes
  *  and everywhere a chain is shown: the matrix row edge, chart lines, legend
  *  and dropdown swatches. They are NOT a validated categorical palette —
- *  Robinhood lime is ~1.1:1 on the light panel and Arbitrum navy ~1.5:1 on the
+ *  Robinhood green is ~1.3:1 on the light panel and Arbitrum navy ~1.5:1 on the
  *  dark one — so identity never rests on colour alone: names sit in the
  *  legend and the hover readout. */
 export const CHAIN_COLORS: Record<string, { light: string; dark: string }> = {
   arbitrum: { light: '#213147', dark: '#213147' },
-  robinhood: { light: '#CCFF00', dark: '#CCFF00' },
+  robinhood: { light: '#98F600', dark: '#98F600' },
   base: { light: '#0052FF', dark: '#0052FF' },
   solana: { light: '#A15BE6', dark: '#A15BE6' },
   bsc: { light: '#B26A00', dark: '#BC7C14' },
