@@ -1,23 +1,29 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
-  chainMatrix, rankOf,
-  type ChainCell, type ChainMatrix, type HistoryResponse, type MatrixResponse, type VenueCell,
+  chainMatrix,
+  type ChainCell, type ChainMatrix, type HistoryResponse, type MatrixResponse, type TickInfo, type VenueCell, type VenueMatrixResponse, type WindowStat,
 } from '@shared';
-import { useDashboard, ARB_CHAINS, VIEW_LABEL, type ViewMode } from '../store';
-import { C, KIND_LABEL, chainColor, rankShade } from '../theme';
+import { useDashboard, ARB_CHAINS, type DateRange } from '../store';
+import { C, KIND_LABEL, chainColor } from '../theme';
 import { Panel, SectionHead, MoreInfo, ChainLogo, MultiSelect, Select, PAGE_PAD } from '../components/ui';
 import { LineChart, type ChartSeries } from '../components/LineChart';
-import { fetchHistory, fetchMatrix } from '../lib/api';
+import { fetchHistory, fetchMatrix, fetchTicks, fetchVenueMatrix } from '../lib/api';
 import { fmtBps, fmtHm, fmtTick, sizeLabel } from '../lib/format';
 
 /**
  * The whole dashboard, one long page under one filter bar:
  *
- *   1. CHAIN OVERVIEW — chain × size matrix, at the last snapshot or as the median
- *      of a rolling window (the View).
- *   2. COST THROUGH TIME — one line per venue at the selected size.
- *   3. COST AGAINST SIZE — one line per venue at the last snapshot.
- *   4. VENUES — the table behind it all, with why a venue has no number.
+ *   1. CHAIN OVERVIEW — chain × size: the last snapshot (TIME = Latest), or
+ *      the median over the selected date range.
+ *   2. COST THROUGH TIME — one line per venue at the selected size, over the
+ *      span (the last 24 hours, or the date range).
+ *   3. COST AGAINST SIZE — one line per venue at the slider's snapshot.
+ *   4. VENUE OVERVIEW — venue × size, grouped by chain, plain numbers. A
+ *      slider moves it through the span one snapshot at a time; "Aggregate"
+ *      replaces the slider's moment with the span's median / best / worst.
+ *
+ * So there are two time controls, each with one job: TIME picks the span, the
+ * slider picks a moment inside it for the venue-level views.
  *
  * Lines are coloured by CHAIN; propAMMs are dashed; the legend sits beside the
  * plot and the hover readout names every line, so two venues of one chain are
@@ -46,28 +52,16 @@ function agoLabel(ms: number, days = false): string {
   if (days && m % 1440 === 0) return `${m / 1440}d ago`;
   return m % 60 === 0 ? `${m / 60}h ago` : `${Math.floor(m / 60)}h ${m % 60}m ago`;
 }
-const VIEWS: ViewMode[] = ['last', '24h', '7d'];
-const KIND_DASH: Record<string, string | undefined> = { propamm: '6 4', clob: '2 3', vault: '8 3 2 3' };
+const KIND_DASH: Record<string, string | undefined> = { propamm: '6 4', aggregator: '2 4', clob: '2 3', vault: '8 3 2 3' };
 
-/** the marker glyphs, shared by the column headers and the buy-vs-sell bar's meaning. */
-const MARK = { buy: '▲', sell: '○' };
+/** the order venue types are listed in when the venue table is grouped by type. */
+const KIND_ORDER = ['amm', 'propamm', 'aggregator', 'clob', 'vault', 'cex'];
+const STAT_LABEL: Record<WindowStat, string> = { median: 'Median', best: 'Best', worst: 'Worst' };
+const dayOf = (ts: number): string => new Date(ts).toISOString().slice(0, 10);
+const dateInput = { font: 'inherit', fontSize: 11, color: 'var(--text)', background: 'var(--panel)', border: '1px solid var(--pill-border)', borderRadius: 4, padding: '4px 6px' } as const;
 
-/** buy cost against sell cost on one shared axis: ▲ buy, ○ sell, the bar between. */
-function BuySell({ c, lo, hi }: { c: VenueCell; lo: number; hi: number }) {
-  if (c.buyCost == null && c.sellCost == null) return <span style={{ color: C.faint2 }}>–</span>;
-  const W = 150;
-  const x = (v: number) => 6 + ((Math.max(lo, Math.min(hi, v)) - lo) / (hi - lo || 1)) * (W - 12);
-  const zero = lo < 0 && hi > 0 ? x(0) : null;
-  return (
-    <svg width={W} height={16} role="img" aria-label={`buy ${c.buyCost == null ? 'none' : fmtBps(c.buyCost)} bps, sell ${c.sellCost == null ? 'none' : fmtBps(c.sellCost)} bps`}>
-      <line x1={6} x2={W - 6} y1={8} y2={8} stroke="var(--border-soft)" />
-      {zero != null && <line x1={zero} x2={zero} y1={2} y2={14} stroke="var(--border)" />}
-      {c.buyCost != null && c.sellCost != null && <line x1={x(c.buyCost)} x2={x(c.sellCost)} y1={8} y2={8} stroke="var(--dim2)" strokeWidth={2} />}
-      {c.sellCost != null && <circle cx={x(c.sellCost)} cy={8} r={3.5} fill="var(--panel)" stroke="var(--text2)" strokeWidth={1.5} />}
-      {c.buyCost != null && <path d={`M${x(c.buyCost) - 4},12 L${x(c.buyCost) + 4},12 L${x(c.buyCost)},4 Z`} fill="var(--text2)" />}
-    </svg>
-  );
-}
+/** one cell of the per-venue table, whichever view produced it. */
+interface VCell { cost: number | null; buy: number | null; sell: number | null; gas: number | null; filled?: number; total?: number; reason: string | null }
 
 export function DashboardTab() {
   const d = useDashboard();
@@ -75,13 +69,32 @@ export function DashboardTab() {
   const size = d.sizes.includes(d.size) ? d.size : d.sizes[0] ?? d.size;
   const tick = d.latest?.tick ?? null;
   const tickTs = tick?.tickTs;
+  const snapTick = d.snap?.tick ?? null;
+  // the SPAN everything time-based covers: the last 24 hours up to the latest
+  // snapshot, or the selected date range (UTC days, clipped to the latest).
+  const span = useMemo(() => {
+    if (tickTs == null) return null;
+    if (!d.range) return { from: tickTs - DAY + 15 * 60_000, to: tickTs };
+    const from = Date.parse(`${d.range.from}T00:00:00Z`), to = Math.min(Date.parse(`${d.range.to}T23:59:59Z`), tickTs);
+    return Number.isFinite(from) && Number.isFinite(to) && to >= from ? { from, to } : null;
+  }, [d.range, tickTs]);
+  const [ticks, setTicks] = useState<TickInfo[]>([]);
+  /** slider position as a tick time; null = the span's last snapshot. */
+  const [pos, setPos] = useState<number | null>(null);
+  const [agg, setAgg] = useState(false);
+  const [groupBy, setGroupBy] = useState<'chain' | 'type'>('chain');
+  const [stat, setStat] = useState<WindowStat>('median');
+  const [venueWin, setVenueWin] = useState<VenueMatrixResponse | null>(null);
   const [tip, setTip] = useState<{ x: number; y: number; lines: string[] } | null>(null);
   const [windowed, setWindowed] = useState<MatrixResponse | null>(null);
   const [hist, setHist] = useState<HistoryResponse | null>(null);
   const [histErr, setHistErr] = useState<string | null>(null);
 
   // ── data ──
-  const productCells = useMemo(() => d.cells.filter((c) => product.markets.includes(c.market)), [d.cells, product]);
+  // two snapshots are in play: LATEST (the Chain Overview in Latest mode, and
+  // the list of venues) and the SLIDER's (venue table, Cost Against Size).
+  const productCells = useMemo(() => d.latestCells.filter((c) => product.markets.includes(c.market)), [d.latestCells, product]);
+  const sliderCells = useMemo(() => d.cells.filter((c) => product.markets.includes(c.market)), [d.cells, product]);
   // the chains shown, and the venues of this pair on them — the Venues dropdown,
   // the chart lines, and (with the selection applied) every number on the page
   const selChains = useMemo(() => d.chainIds.filter((c) => !d.chainOff[c]), [d.chainIds, d.chainOff]);
@@ -89,7 +102,7 @@ export function DashboardTab() {
     const seen = new Map<string, VenueCell>();
     for (const c of productCells) if (selChains.includes(c.chain) && !seen.has(`${c.venueId}|${c.market}`)) seen.set(`${c.venueId}|${c.market}`, c);
     return [...seen.entries()]
-      .map(([key, c]) => ({ key, venueId: c.venueId, chain: c.chain, kindOf: c.venueKind, label: `${d.venuesById[c.venueId]?.name ?? c.venueId} · ${d.chainName(c.chain).split(' ')[0]}` }))
+      .map(([key, c]) => ({ key, venueId: c.venueId, chain: c.chain, kindOf: c.venueKind, name: d.venuesById[c.venueId]?.name ?? c.venueId, label: `${d.venuesById[c.venueId]?.name ?? c.venueId} · ${d.chainName(c.chain).split(' ')[0]}` }))
       .sort((a, b) => d.chainIds.indexOf(a.chain) - d.chainIds.indexOf(b.chain) || a.label.localeCompare(b.label));
   }, [productCells, selChains, d.venuesById, d.chainName, d.chainIds]);
   const shown = useMemo(() => venueKeys.filter((v) => !d.venueOff[v.venueId]), [venueKeys, d.venueOff]);
@@ -100,69 +113,115 @@ export function DashboardTab() {
     return kinds.length < 2 ? [] : kinds.map((k) => ({ label: `All ${KIND_LABEL[k] ?? k}s`, values: [...new Set(venueKeys.filter((v) => v.kindOf === k).map((v) => v.venueId))] }));
   }, [venueKeys]);
 
-  // windowed matrix (24h / 7d median) — computed by the server over stored
-  // ticks, for the same venue and chain selection
+  // the snapshots in the span — the slider's stops
+  useEffect(() => {
+    if (!span) { setTicks([]); return; }
+    let live = true;
+    fetchTicks(span.from, span.to).then((t) => { if (live) setTicks(t.filter((x) => x.complete).sort((a, b) => a.tickTs - b.tickTs)); }).catch(() => { if (live) setTicks([]); });
+    return () => { live = false; };
+  }, [span?.from, span?.to]);
+  // a new span starts the slider at its last snapshot
+  useEffect(() => { setPos(null); }, [span?.from, span?.to]);
+  const lastStop = ticks.length ? ticks[ticks.length - 1].tickTs : null;
+  const stopTs = pos != null && ticks.some((t) => t.tickTs === pos) ? pos : lastStop;
+  const stopIdx = stopTs == null ? 0 : Math.max(0, ticks.findIndex((t) => t.tickTs === stopTs));
+  // the slider's snapshot is fetched by the store (it is also what Cost Against Size shows)
+  useEffect(() => { d.pin(stopTs); }, [stopTs]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Chain Overview over a date range: the median, computed by the server over
+  // the stored snapshots, for the same venue and chain selection
   const venueSel = [...new Set(shown.map((v) => v.venueId))].sort().join(',');
   const chainSel = selChains.join(',');
   useEffect(() => {
-    if (d.view === 'last' || tickTs == null) { setWindowed(null); return; }
+    if (!d.range || !span) { setWindowed(null); return; }
     let live = true;
     setWindowed(null);
-    fetchMatrix(product.id, d.view, venueSel ? venueSel.split(',') : [], chainSel ? chainSel.split(',') : [])
+    fetchMatrix(product.id, span.from, span.to, venueSel ? venueSel.split(',') : [], chainSel ? chainSel.split(',') : [])
       .then((m) => { if (live) setWindowed(m); }).catch(() => undefined);
     return () => { live = false; };
-  }, [d.view, product.id, venueSel, chainSel, tickTs]);
+  }, [d.range, span?.from, span?.to, product.id, venueSel, chainSel]);
 
   const lastMatrix = useMemo(
     () => chainMatrix(activeCells, d.latest?.chains ?? [], selChains, d.sizes),
     [activeCells, d.latest, selChains, d.sizes],
   );
-  const matrix: ChainMatrix | null = d.view === 'last' ? lastMatrix : windowed?.matrix ?? null;
+  const matrix: ChainMatrix | null = !d.range ? lastMatrix : windowed?.matrix ?? null;
   /** a chain whose venues are all switched off is empty by choice, not by the market. */
   const deselected = (chain: string): boolean => productCells.some((c) => c.chain === chain) && !activeCells.some((c) => c.chain === chain);
 
-  // per-venue history at the selected size; the range follows the View
-  const days = d.view === '7d' ? 7 : 1;
+  // the venue table's aggregate over the span (median / best / worst per venue)
   useEffect(() => {
-    if (tickTs == null) return;
+    if (!agg || !span) { setVenueWin(null); return; }
     let live = true;
-    fetchHistory(product.id, size, tickTs - days * DAY, tickTs)
+    setVenueWin(null);
+    fetchVenueMatrix(product.id, span.from, span.to, stat).then((m) => { if (live) setVenueWin(m); }).catch(() => undefined);
+    return () => { live = false; };
+  }, [agg, stat, span?.from, span?.to, product.id]);
+
+  // per-venue history at the selected size, over the span
+  useEffect(() => {
+    if (!span) return;
+    let live = true;
+    fetchHistory(product.id, size, span.from, span.to)
       .then((h) => { if (live) { setHist(h); setHistErr(null); } })
       .catch((e) => { if (live) setHistErr((e as Error).message); });
     return () => { live = false; };
-  }, [product.id, size, days, tickTs]);
+  }, [product.id, size, span?.from, span?.to]);
 
   const timeSeries: ChartSeries[] = useMemo(() => shown.map((v) => ({
-    id: v.key, label: v.label, color: chainColor(v.chain, d.theme), dash: KIND_DASH[v.kindOf],
+    id: v.key, label: v.label, name: v.name, chain: { id: v.chain, name: d.chainName(v.chain) }, color: chainColor(v.chain, d.theme), dash: KIND_DASH[v.kindOf],
     points: (hist?.points ?? []).map((p) => ({ x: p.tickTs, y: p.venues[v.key] ?? null })),
   })), [shown, hist, d.theme]);
 
   const sizeSeries: ChartSeries[] = useMemo(() => shown.map((v) => ({
-    id: v.key, label: v.label, color: chainColor(v.chain, d.theme), dash: KIND_DASH[v.kindOf],
-    points: d.sizes.map((s) => ({ x: s, y: productCells.find((c) => `${c.venueId}|${c.market}` === v.key && c.sizeUsd === s)?.cellCost ?? null })),
-  })), [shown, productCells, d.sizes, d.theme]);
+    id: v.key, label: v.label, name: v.name, chain: { id: v.chain, name: d.chainName(v.chain) }, color: chainColor(v.chain, d.theme), dash: KIND_DASH[v.kindOf],
+    points: d.sizes.map((s) => ({ x: s, y: sliderCells.find((c) => `${c.venueId}|${c.market}` === v.key && c.sizeUsd === s)?.cellCost ?? null })),
+  })), [shown, sliderCells, d.sizes, d.theme]);
 
-  // venue table at the last snapshot, selected size
-  const rows = useMemo(() => {
-    // a venue with no price on either side has nothing to show in this table
-    const here = activeCells.filter((c) => c.sizeUsd === size && (c.buyCost != null || c.sellCost != null));
-    const filled = here.filter((c) => c.cellCost != null).map((c) => c.cellCost!);
-    return here
-      .map((c) => ({
-        c,
-        rank: c.cellCost == null ? null : rankOf(c.cellCost, filled),
-      }))
-      .sort((a, b) => (a.c.cellCost ?? Infinity) - (b.c.cellCost ?? Infinity) || a.c.venueId.localeCompare(b.c.venueId));
-  }, [activeCells, size]);
-  const ranked = rows.filter((r) => r.rank != null).length;
-  // shared buy/sell axis, capped at 4× the upper quartile so one far-off venue
-  // does not flatten the rest (its markers pin to the edge; the numbers stand).
-  const [lo, hi] = useMemo(() => {
-    const vals = rows.flatMap((r) => [r.c.buyCost, r.c.sellCost]).filter((v): v is number => v != null).sort((a, b) => a - b);
-    if (!vals.length) return [0, 1];
-    const cap = Math.max(vals[Math.floor((vals.length - 1) * 0.75)] * 4, 5);
-    return [Math.min(0, vals[0]), Math.min(vals[vals.length - 1], cap)];
-  }, [rows]);
+  // ── the per-venue table: venue × size at the slider's snapshot, or the span's aggregate ──
+  const vtable = useMemo(() => {
+    const cellOf = (key: string, s: number): VCell => {
+      if (agg) {
+        const w = venueWin?.venues[key]?.[s];
+        if (!w) return { cost: null, buy: null, sell: null, gas: null, reason: venueWin ? 'no snapshot in this span' : 'loading…' };
+        return {
+          cost: w.cost, buy: w.buyCost, sell: w.sellCost, gas: null, filled: w.filled, total: w.total,
+          reason: w.cost != null ? null : w.filled === 0 ? `never filled ${sizeLabel(s)} in this span` : `filled ${sizeLabel(s)} in only ${w.filled} of ${w.total} snapshots — too few for a median`,
+        };
+      }
+      const c = sliderCells.find((x) => `${x.venueId}|${x.market}` === key && x.sizeUsd === s);
+      if (!c) return { cost: null, buy: null, sell: null, gas: null, reason: 'not tracked at this snapshot' };
+      return { cost: c.cellCost, buy: c.buyCost, sell: c.sellCost, gas: c.gasBps, reason: c.cellCost == null ? c.reason ?? c.status.replace(/_/g, ' ') : null };
+    };
+    const rows = shown.map((v) => ({ v, market: v.key.split('|')[1], cells: new Map(d.sizes.map((s) => [s, cellOf(v.key, s)] as const)) }));
+    // the cheapest venue per size column, across the whole table (not per group)
+    const best = new Map(d.sizes.map((s) => {
+      const costs = rows.map((r) => r.cells.get(s)!.cost).filter((c): c is number => c != null);
+      return [s, costs.length > 1 ? Math.min(...costs) : null] as const;
+    }));
+    // the fill scale, one per SIZE COLUMN over every venue in it: the cheapest
+    // venue at that size is green, the most expensive is red, and the rest sit
+    // between by how far they are from the cheapest. Distance is on a log
+    // scale — costs in one column can span 1 to several hundred bps, and a
+    // linear scale would leave everything but the worst venue the same green.
+    const scale = new Map(d.sizes.map((s) => {
+      const costs = rows.map((r) => r.cells.get(s)!.cost).filter((c): c is number => c != null);
+      if (costs.length < 2) return [s, null] as const;
+      const lo = Math.min(...costs), hi = Math.max(...costs);
+      return [s, (y: number): number => (hi > lo ? Math.log1p(y - lo) / Math.log1p(hi - lo) : 0)] as const;
+    }));
+    const byCost = (a: (typeof rows)[number], b: (typeof rows)[number]) =>
+      (a.cells.get(size)?.cost ?? Infinity) - (b.cells.get(size)?.cost ?? Infinity) || a.v.label.localeCompare(b.v.label);
+    // every selected venue is a row; a size it has no value for shows a dash
+    const live = rows;
+    // grouped by chain, or by venue type; cheapest first inside a group at the selected size
+    const groups = groupBy === 'chain'
+      ? selChains.map((chain) => ({ key: chain as string, label: d.chainName(chain), chain: chain as string | null, rows: live.filter((r) => r.v.chain === chain).sort(byCost) }))
+      : [...new Set(live.map((r) => r.v.kindOf))]
+        .sort((a, b) => KIND_ORDER.indexOf(a) - KIND_ORDER.indexOf(b))
+        .map((kind) => ({ key: kind as string, label: `${KIND_LABEL[kind] ?? kind}s`, chain: null as string | null, rows: live.filter((r) => r.v.kindOf === kind).sort(byCost) }));
+    return { groups: groups.filter((g) => g.rows.length), best, scale };
+  }, [shown, sliderCells, venueWin, agg, selChains, d.sizes, size, groupBy, d.chainName]);
 
   if (!d.meta) {
     return <div style={{ padding: 40, fontSize: 11, color: d.error ? C.red : C.faint }}>{d.error ? `Cannot reach the API — ${d.error}` : 'loading…'}</div>;
@@ -180,6 +239,16 @@ export function DashboardTab() {
     const fill = cell.rank == null || worst < 2 ? null : cell.rank === 1 ? `var(--best-bg${sel})` : cell.rank === worst ? `var(--worst-bg${sel})` : null;
     return fill ?? colBg(s);
   };
+  /** an aggregator row's route for a buy at the selected size: the top paths
+   *  in the cell, every path in the hover text. */
+  const routeOf = (venueId: string, market: string): { short: string; full: string } | null => {
+    const route = d.snap?.rows.find((r) => r.venueId === venueId && r.market === market && r.sizeUsd === size && r.side === 'buy')?.route;
+    if (!route?.length) return null;
+    const fmt = (r: { venue: string; share: number }) => `${r.venue} ${Math.round(r.share * 100)}%`;
+    return { short: route.slice(0, 3).map(fmt).join(' · ') + (route.length > 3 ? ` · +${route.length - 3}` : ''), full: `buy route: ${route.map(fmt).join(' · ')}` };
+  };
+  /** chart tooltip header: the pair and the trade size — "ETH/USD • $10K". */
+  const tipHead = (s: number): string => `${product.label.replace(/\s+/g, '')} • ${sizeLabel(s).toUpperCase()}`;
   const showTip = (e: React.MouseEvent | React.FocusEvent, lines: string[]) => {
     const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
     setTip({ x: r.left + r.width / 2, y: r.bottom + 6, lines });
@@ -188,21 +257,29 @@ export function DashboardTab() {
   const histFrom = hist?.points.length ? hist.points[0].tickTs : null;
   const histTo = hist?.points.length ? hist.points[hist.points.length - 1].tickTs : null;
   const longAxis = histFrom != null && histTo != null && histTo - histFrom > DAY;
+  /** x-axis label: time ago in Latest mode; the date (or the time, inside one day) for a range. */
+  const xLabel = (x: number): string => (!d.range ? agoLabel((histTo ?? x) - x, longAxis) : longAxis ? fmtTick(x).slice(0, -6) : fmtHm(x));
+  const setRange = (r: DateRange | null) => d.set('range', r);
+  const today = dayOf(Date.now());
   const selText = shown.length === venueKeys.length ? 'all venues' : `${shown.length} of ${venueKeys.length} venues selected`;
-  const viewNote = d.view === 'last'
+  const viewNote = !d.range
     ? (tick ? `snapshot ${fmtTick(tick.tickTs)} UTC` : 'no snapshot yet')
     : windowed ? `median of ${windowed.ticks} snapshot${windowed.ticks === 1 ? '' : 's'} · ${fmtTick(windowed.from)} → ${fmtTick(windowed.to)} UTC` : 'loading…';
-  const th = { textAlign: 'left' as const, padding: '7px 10px', fontSize: 9, letterSpacing: '.08em', color: C.faint2, fontWeight: 400, whiteSpace: 'nowrap' as const };
-  const td = { padding: '7px 10px', whiteSpace: 'nowrap' as const };
-  const num = { ...td, textAlign: 'right' as const };
-
   return (
     <div style={{ padding: `14px ${PAGE_PAD}px 0`, display: 'flex', flexDirection: 'column', gap: 12, maxWidth: CONTENT_MAX, margin: '0 auto', boxSizing: 'content-box' }}>
       {/* ── the one filter bar ── */}
       <Panel style={{ padding: '9px 12px', position: 'sticky', top: 42, zIndex: 40, background: 'var(--filter-bg)' }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 14, flexWrap: 'wrap' }}>
           <Select label="PAIR" value={product.id} options={d.products.map((p) => ({ value: p.id, label: p.label }))} onChange={(v) => d.set('product', v)} />
-          <Select label="VIEW" value={d.view} options={VIEWS.map((v) => ({ value: v, label: VIEW_LABEL[v] }))} onChange={(v) => d.set('view', v as ViewMode)} />
+          <Select label="TIME" value={d.range ? 'range' : 'latest'} options={[{ value: 'latest', label: 'Latest' }, { value: 'range', label: 'Date range' }]}
+            onChange={(v) => setRange(v === 'latest' ? null : { from: dayOf(Date.now() - 6 * DAY), to: today })} />
+          {d.range && (
+            <span style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11, color: C.text3 }}>
+              <input type="date" aria-label="range start (UTC day)" value={d.range.from} max={d.range.to} onChange={(e) => e.target.value && setRange({ from: e.target.value, to: d.range!.to })} style={dateInput} />
+              to
+              <input type="date" aria-label="range end (UTC day)" value={d.range.to} min={d.range.from} max={today} onChange={(e) => e.target.value && setRange({ from: d.range!.from, to: e.target.value })} style={dateInput} />
+            </span>
+          )}
           <Select label="SIZE" value={String(size)} options={d.sizes.map((s) => ({ value: String(s), label: sizeLabel(s) }))} onChange={(v) => d.set('size', Number(v))} />
           <MultiSelect label="CHAINS" options={d.chainIds.map((c) => ({ value: c, label: d.chainName(c), color: chainColor(c, d.theme) }))}
             isOn={(c) => !d.chainOff[c]} onToggle={d.toggleChain} onSetAll={d.setChains} />
@@ -216,8 +293,9 @@ export function DashboardTab() {
         <SectionHead title="Chain Overview" right={
           <MoreInfo label="About the chain overview">
             <div style={{ color: C.text }}>{product.label} · best venue per chain, {selText} · {viewNote}</div>
-            <div>Each cell is the chain's best venue cost in bps from the CEX reference mid, gas included; under it, the distance from the best chain in the column. Lower is better.</div>
-            {d.view !== 'last' && <div>Median views take each snapshot's best-venue cost and show the middle one; n/N is how many of the window's snapshots the chain filled that size in — under half and the cell stays empty.</div>}
+            <div>Each cell is the chain's best venue cost in bps from the reference price, gas included; under it, the distance from the best chain in the column. Lower is better.</div>
+            <div>The reference price is the average of the Binance and Coinbase mid prices at the moment of each chain's block.</div>
+            {d.range && <div>Over a date range each cell is the median: take each snapshot's best-venue cost and show the middle one; n/N is how many of the range's snapshots the chain filled that size in — under half and the cell stays empty.</div>}
             <div>Inside a column the best chain's cell is green and the worst chain's is red; the ones between have no fill. The red figure under a cost is its distance from the best chain. The shaded column is the selected size. An empty cell has no value — hover it for the reason.</div>
           </MoreInfo>} />
         <div style={{ overflowX: 'auto' }}>
@@ -279,14 +357,16 @@ export function DashboardTab() {
       <Panel>
         <SectionHead title="Cost Through Time" right={
           <MoreInfo label="About cost through time">
+            <div>{d.range ? 'Covers the selected date range.' : 'Covers the last 24 hours.'} The marker is the snapshot the Venue Overview's slider is on.</div>
             <div>One line per venue at {sizeLabel(size)}, one point per snapshot: the venue's cost (average of buy and sell, gas included).</div>
-            <div>Solid = AMM, dashed = propAMM.</div>
+            <div>Solid = AMM, dashed = propAMM, dotted = aggregator.</div>
             <div>A gap means the venue did not fill {sizeLabel(size)} at that snapshot.</div>
           </MoreInfo>} />
         <div style={{ padding: '12px 0 6px' }}>
           <LineChart series={timeSeries} xScale="time" focus height={320}
+            markX={!agg && stopTs !== lastStop ? stopTs : null}
             xTicks={histTo != null && histFrom != null ? agoTicks(histFrom, histTo) : undefined}
-            xFmt={(x) => agoLabel((histTo ?? x) - x, longAxis)} xTitle={(x) => `${agoLabel((histTo ?? x) - x, longAxis)} · snapshot ${fmtTick(x)} UTC`}
+            xFmt={xLabel} xTitle={() => tipHead(size)} xSub={(x) => `${!d.range ? `${agoLabel((histTo ?? x) - x, longAxis)} · ` : ''}snapshot ${fmtTick(x)} UTC`}
             empty={histErr ? `history unavailable — ${histErr}` : !hist ? 'loading…' : shown.length ? 'no selected venue fills this size in the range' : 'no venue selected'} />
         </div>
       </Panel>
@@ -295,57 +375,104 @@ export function DashboardTab() {
       <Panel>
         <SectionHead title="Cost Against Size" right={
           <MoreInfo label="About cost against size">
-            <div>One line per venue at the last snapshot. The size axis is logarithmic.</div>
+            <div>One line per venue at the snapshot being shown{snapTick ? ` (${fmtTick(snapTick.tickTs)} UTC)` : ''}. The size axis is logarithmic.</div>
             <div>A line stops where the venue no longer fills the full size — the gap is real, not interpolated.</div>
           </MoreInfo>} />
         <div style={{ padding: '12px 0 6px' }}>
-          <LineChart series={sizeSeries} xScale="log" xTicks={d.sizes} focus height={340} xFmt={sizeLabel} xTitle={(x) => `size ${sizeLabel(x)}`}
+          <LineChart series={sizeSeries} xScale="log" xTicks={d.sizes} focus height={340} xFmt={sizeLabel} xTitle={(x) => tipHead(x)}
             empty={shown.length ? 'no selected venue fills any size at this snapshot' : 'no venue selected'} />
         </div>
       </Panel>
 
-      {/* ── 4. the venues behind it ── */}
+      {/* ── 4. venue × size, grouped by chain, plain ── */}
       <Panel>
-        <SectionHead title="Venues" right={
-          <MoreInfo label="About the venue table">
-            <div>Buy, sell and cost are in bps and include gas. ▲ marks the buy cost, ○ the sell cost.</div>
-            <div>Cost = (buy + sell) / 2 — half the round-trip spread — only when both sides fill the full size.</div>
-            <div>The logo is the venue's chain.</div>
-          </MoreInfo>} />
+        <SectionHead title="Venue Overview" right={
+          <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <Select label="GROUP BY" value={groupBy} options={[{ value: 'chain', label: 'Chain' }, { value: 'type', label: 'Type' }]} onChange={(v) => setGroupBy(v as 'chain' | 'type')} />
+          <MoreInfo label="About the venue overview">
+            <div style={{ color: C.text }}>{product.label} · {selText} · {agg ? `${STAT_LABEL[stat].toLowerCase()} over ${venueWin ? `${venueWin.ticks} snapshots` : 'the span'}` : snapTick ? `snapshot ${fmtTick(snapTick.tickTs)} UTC` : 'no snapshot'}</div>
+            <div>Each cell is that venue's cost in bps at that size: the average of its buy and sell cost, gas included, and only when both sides fill the full size. The small figure under it is how far it is above the cheapest venue in that column; a dash means no value. Each size column is shaded on its own, across every venue in it: the cheapest venue at that size is green, the most expensive is red, and the rest sit between by how far they are from the cheapest. Hover a cell for the two sides, or for why it is blank.</div>
+            <div>The slider under the table moves through the span one snapshot at a time ({d.range ? 'the selected date range' : 'the last 24 hours'}). It also sets the snapshot Cost Against Size shows.</div>
+            <div>Aggregate replaces the slider's moment with one figure per cell over the whole span: the median (needs the venue to have filled the size in at least half the snapshots), the best (lowest) or the worst (highest). The hover text says how many snapshots the venue filled that size in.</div>
+            <div>Venues are grouped by chain or by type (AMM, propAMM, aggregator), cheapest first inside a group at the selected size. An aggregator row is what you get by sending the size to that router; hover its name for where the buy route went at the selected size. These are quotes, not fills.</div>
+          </MoreInfo>
+          </span>} />
         <div style={{ overflowX: 'auto' }}>
-          <table style={{ borderCollapse: 'collapse', width: '100%', minWidth: 900, fontSize: 11 }}>
+          <table style={{ borderCollapse: 'collapse', width: '100%', minWidth: 920, fontSize: 11 }}>
             <thead>
               <tr>
-                <th style={{ ...th, textAlign: 'right' }}>RANK</th><th style={th}>VENUE</th><th style={th}>CLASS</th>
-                <th style={{ ...th, textAlign: 'right' }}>COST</th><th style={th}>PAIR</th>
-                <th style={{ ...th, textAlign: 'right' }}>BUY {MARK.buy}</th><th style={{ ...th, textAlign: 'right' }}>SELL {MARK.sell}</th>
-                <th style={th}>BUY {MARK.buy} vs SELL {MARK.sell}</th><th style={th}>STATUS</th>
+                <th style={{ textAlign: 'left', padding: '8px 12px', fontSize: 9, letterSpacing: '.08em', color: C.faint2, fontWeight: 400 }}>VENUE</th>
+                {d.sizes.map((s) => (
+                  <th key={s} style={{ textAlign: 'right', padding: '8px 10px', fontSize: 10, color: C.text3, fontWeight: 500 }}>{sizeLabel(s)}</th>
+                ))}
               </tr>
             </thead>
-            <tbody>
-              {rows.map(({ c, rank }) => (
-                <tr key={`${c.venueId}|${c.market}`} style={{ borderTop: `1px solid ${C.line2}` }}>
-                  <td style={{ ...num, color: C.text3 }}>{rank == null ? '' : `#${rank}`}</td>
-                  <td style={{ ...td, color: C.text }} title={d.chainName(c.chain)}>
-                    <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                      <ChainLogo chain={c.chain} name={d.chainName(c.chain)} color={chainColor(c.chain, d.theme)} size={16} />
-                      {d.venuesById[c.venueId]?.name ?? c.venueId}<span style={{ position: 'absolute', width: 1, height: 1, overflow: 'hidden', clip: 'rect(0 0 0 0)' }}> on {d.chainName(c.chain)}</span>
-                    </span>
-                  </td>
-                  <td style={{ ...td, color: C.text3 }}>{KIND_LABEL[c.venueKind] ?? c.venueKind}</td>
-                  <td style={{ ...num, fontWeight: 600, color: C.textStrong, background: rank == null ? 'transparent' : rankShade(rank, ranked) }}>{c.cellCost == null ? '' : fmtBps(c.cellCost)}</td>
-                  <td style={{ ...td, color: C.text3 }}>{c.market}</td>
-                  <td style={num}>{c.buyCost == null ? '' : fmtBps(c.buyCost)}</td>
-                  <td style={num}>{c.sellCost == null ? '' : fmtBps(c.sellCost)}</td>
-                  <td style={td}><BuySell c={c} lo={lo} hi={hi} /></td>
-                  <td style={{ ...td, whiteSpace: 'normal', minWidth: 220, color: c.status === 'ok' ? C.green : C.amber, fontSize: 10 }}>
-                    {c.status === 'ok' ? '✓ OK' : <>⚠ {c.status.replace(/_/g, ' ')}<span style={{ color: C.text3 }}> — {c.reason}</span></>}
-                  </td>
+            {vtable.groups.map(({ key, label: groupLabel, chain, rows }) => (
+              <tbody key={key}>
+                <tr style={{ borderTop: `1px solid ${C.line}` }}>
+                  <th colSpan={d.sizes.length + 1} scope="rowgroup" style={{ textAlign: 'left', padding: '9px 12px 7px', fontSize: 11, fontWeight: 600, color: C.text }}>
+                    <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>{chain && <ChainLogo chain={chain} name={groupLabel} color={chainColor(chain, d.theme)} size={16} />}{groupLabel}</span>
+                  </th>
                 </tr>
-              ))}
-              {!rows.length && <tr><td colSpan={9} style={{ ...td, color: C.faint, padding: 20 }}>no venue quotes {product.label} at the last snapshot</td></tr>}
-            </tbody>
+                {rows.map(({ v, market, cells }) => {
+                  const route = routeOf(v.venueId, market);
+                  return (
+                    <tr key={v.key} style={{ borderTop: `1px solid ${C.line2}` }}>
+                      <td style={{ padding: chain ? '7px 12px 7px 36px' : '7px 12px', whiteSpace: 'nowrap' }}>
+                        {/* by type, the chain is no longer in the group header: its logo leads the row */}
+                        <div title={route?.full} style={{ display: 'flex', alignItems: 'center', gap: 8, color: C.text }}>
+                          {!chain && <ChainLogo chain={v.chain} name={d.chainName(v.chain)} color={chainColor(v.chain, d.theme)} size={16} />}{v.name}
+                        </div>
+                      </td>
+                      {d.sizes.map((s) => {
+                        const cell = cells.get(s)!;
+                        const label = `${v.name} on ${d.chainName(v.chain)}, ${sizeLabel(s)}`;
+                        const colBest = vtable.best.get(s);
+                        const delta = cell.cost != null && colBest != null ? cell.cost - colBest : null;
+                        const red = cell.cost != null ? vtable.scale.get(s)?.(cell.cost) : undefined;
+                        const fill = red !== undefined ? `color-mix(in srgb, color-mix(in oklch, var(--red) ${Math.round(red * 100)}%, var(--green)) 22%, transparent)` : 'transparent';
+                        const sides = `buy ${cell.buy == null ? '–' : fmtBps(cell.buy)} · sell ${cell.sell == null ? '–' : fmtBps(cell.sell)} bps${cell.gas != null ? ` · gas ${fmtBps(cell.gas)} bps (included)` : ''}`;
+                        const lines = cell.cost == null
+                          ? [cell.reason ?? 'no value', ...(cell.buy != null || cell.sell != null ? [sides] : [])]
+                          : [sides, ...(delta != null ? [delta > 0 ? `+${fmtBps(delta)} bps from the cheapest venue at this size` : 'the cheapest venue at this size'] : []), ...(cell.total != null ? [`${STAT_LABEL[stat].toLowerCase()} over the span · filled in ${cell.filled} of ${cell.total} snapshots`] : [])];
+                        return (
+                          <td key={s} tabIndex={0} aria-label={`${label}: ${cell.cost == null ? `empty — ${lines[0]}` : `${fmtBps(cell.cost)} bps`}`}
+                            onMouseEnter={(e) => showTip(e, lines)} onMouseLeave={() => setTip(null)} onFocus={(e) => showTip(e, lines)} onBlur={() => setTip(null)}
+                            style={{ padding: '7px 10px', textAlign: 'right', borderLeft: `1px solid ${C.line3}`, whiteSpace: 'nowrap', background: fill }}>
+                            {cell.cost == null
+                              ? <div style={{ fontSize: 13, color: C.faint2 }}>–</div>
+                              : <div style={{ fontSize: 13, fontWeight: 600, color: C.textStrong }}>{fmtBps(cell.cost)}</div>}
+                            {/* distance from the column's cheapest venue; the cheapest itself has none */}
+                            <div style={{ fontSize: 9, color: C.text3, marginTop: 2, minHeight: 11 }}>{delta != null && delta > 0 ? `+${fmtBps(delta)}` : ''}</div>
+                          </td>
+                        );
+                      })}
+                    </tr>
+                  );
+                })}
+              </tbody>
+            ))}
+            {!vtable.groups.length && <tbody><tr><td colSpan={d.sizes.length + 1} style={{ padding: 20, color: C.faint }}>{shown.length ? `no selected venue has a value for ${product.label} at this moment` : `no venue selected for ${product.label}`}</td></tr></tbody>}
           </table>
+        </div>
+        {/* the slider: one stop per snapshot in the span; Aggregate takes its place */}
+        <div style={{ display: 'flex', alignItems: 'center', gap: 14, flexWrap: 'wrap', padding: '10px 12px', borderTop: `1px solid ${C.line}`, fontSize: 11, color: C.text2 }}>
+          <span style={{ flex: 'none', minWidth: 150, color: agg ? C.faint : C.text, fontWeight: 600 }}>
+            {stopTs == null ? 'no snapshot in this span' : `${fmtTick(stopTs)} UTC`}
+            {!agg && stopTs != null && stopTs === lastStop && <span style={{ color: C.text3, fontWeight: 400 }}> · {d.range ? 'last in range' : 'latest'}</span>}
+          </span>
+          <input type="range" aria-label="snapshot shown in the venue overview" min={0} max={Math.max(0, ticks.length - 1)} step={1} value={stopIdx}
+            disabled={agg || ticks.length < 2} onChange={(e) => setPos(ticks[Number(e.target.value)]?.tickTs ?? null)}
+            style={{ flex: '1 1 260px', accentColor: 'var(--accent)', opacity: agg ? 0.4 : 1 }} />
+          <span style={{ flex: 'none', fontSize: 10, color: C.text3 }}>{ticks.length} snapshot{ticks.length === 1 ? '' : 's'}</span>
+          <label style={{ flex: 'none', display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+            <input type="checkbox" checked={agg} onChange={(e) => setAgg(e.target.checked)} style={{ accentColor: 'var(--accent)' }} />
+            Aggregate
+          </label>
+          <select aria-label="how to aggregate over the span" value={stat} disabled={!agg} onChange={(e) => setStat(e.target.value as WindowStat)}
+            style={{ font: 'inherit', fontSize: 11, color: 'var(--text)', background: 'var(--panel)', border: '1px solid var(--pill-border)', borderRadius: 4, padding: '3px 6px', opacity: agg ? 1 : 0.5 }}>
+            {(['median', 'best', 'worst'] as const).map((k) => <option key={k} value={k}>{STAT_LABEL[k]}</option>)}
+          </select>
         </div>
       </Panel>
 

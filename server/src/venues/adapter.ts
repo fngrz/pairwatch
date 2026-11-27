@@ -1,6 +1,6 @@
 import type { PublicClient } from 'viem';
 import type { Connection } from '@solana/web3.js';
-import type { ChainId, NoteCode, QuoteMethod, QuoteRow, Side, VenueMeta } from '@shared';
+import type { ChainId, NoteCode, QuoteMethod, QuoteRow, Side, VenueMeta, RefDetail } from '@shared';
 import type { UsdPricer } from '../pricer.js';
 import type { Config } from '../config.js';
 import type { SwapLeg } from '../chain/swap-sim.js';
@@ -111,6 +111,13 @@ export interface ReferenceRegistry {
    *  baseUSDT mid × wrap basis ÷ the stable's USDT cross. This is the bps
    *  anchor — like-for-like with what actually trades on-chain. */
   midForPair(market: string): number;
+  /** the same anchor with its provenance (per-source mids + status), read AT
+   *  `atTs` from the per-second record — a chain's block timestamp, or an API
+   *  quote's own. Omit `atTs` (or ask outside the record) for the live value.
+   *  null = no source has a mid. */
+  refForPair(market: string, atTs?: number): RefDetail | null;
+  /** `assetUsd` at a moment (same record). */
+  assetUsdAt(base: string, atTs?: number): number;
   /** taker-walk benchmark rows for every tracked pair, prices converted into
    *  the pair's quote terms (wrap basis + stable cross). */
   quote(sizesUsd: readonly number[]): QuoteRow[];

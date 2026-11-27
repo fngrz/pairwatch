@@ -50,7 +50,7 @@ export const CHAIN_COLORS: Record<string, { light: string; dark: string }> = {
   robinhood: { light: '#98F600', dark: '#98F600' },
   base: { light: '#0052FF', dark: '#0052FF' },
   solana: { light: '#A15BE6', dark: '#A15BE6' },
-  bsc: { light: '#B26A00', dark: '#BC7C14' },
+  bsc: { light: '#F0B90B', dark: '#F0B90B' },
 };
 /** Fixed colour per venue CLASS (Explore: one line per class). */
 export const KIND_COLORS: Record<string, { light: string; dark: string }> = {
@@ -74,7 +74,7 @@ export const KIND_DASH: Record<string, number[]> = {
 };
 /** Display label per venue kind (the TYPE filter options). */
 export const KIND_LABEL: Record<string, string> = {
-  amm: 'AMM', propamm: 'PropAMM', clob: 'CLOB', vault: 'Vault', cex: 'CEX',
+  amm: 'AMM', propamm: 'PropAMM', aggregator: 'Aggregator', clob: 'CLOB', vault: 'Vault', cex: 'CEX',
 };
 
 // ── theme-aware getters: canvas + SVG-attribute colors can't use var() ──────

@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import {
-  PRODUCTS, SIZES_USD, chainMatrix, windowMatrix, competitionPercentile, krCells, marketsForKey, pairsOnChain, rankOf, tickFloor, venueCells,
+  PRODUCTS, SIZES_USD, chainMatrix, venueWindowMatrix, windowMatrix, competitionPercentile, krCells, marketsForKey, pairsOnChain, rankOf, tickFloor, venueCells,
   type ChainId, type SnapshotQuote, type TickChain, type VenueMeta,
 } from '@shared';
 import { historyPoints } from '../api.js';
@@ -30,9 +30,9 @@ describe('tick clock', () => {
 
 describe('products and chain coverage', () => {
   it('groups pairs by base asset so chains with different pairs are comparable', () => {
-    expect(PRODUCTS.find((p) => p.id === 'ETH')!.markets).toEqual(['ETH/USDC', 'ETH/USDG']);
-    expect(PRODUCTS.find((p) => p.id === 'BTC')!.markets).toEqual(['WBTC/USDC', 'cbBTC/USDC', 'BTCB/USDC']);
-    expect(marketsForKey('ETH')).toEqual(['ETH/USDC', 'ETH/USDG']);
+    expect(PRODUCTS.find((p) => p.id === 'ETH')!.markets).toEqual(['ETH/USDC', 'ETH/USDG', 'ETH/USDT']);
+    expect(PRODUCTS.find((p) => p.id === 'BTC')!.markets).toEqual(['WBTC/USDC', 'cbBTC/USDC', 'BTCB/USDT']);
+    expect(marketsForKey('ETH')).toEqual(['ETH/USDC', 'ETH/USDG', 'ETH/USDT']);
     expect(marketsForKey('SOL/USDC')).toEqual(['SOL/USDC']);
     expect(marketsForKey('DOGE')).toEqual([]);
   });
@@ -40,6 +40,8 @@ describe('products and chain coverage', () => {
     expect(pairsOnChain('robinhood')).toEqual(['ETH/USDG']);
     expect(pairsOnChain('solana')).toEqual(['SOL/USDC']);
     expect(pairsOnChain('arbitrum')).toEqual(['ETH/USDC', 'WBTC/USDC']);
+    // BNB Chain is measured in USDT: no USDC pair is expected there
+    expect(pairsOnChain('bsc')).toEqual(['ETH/USDT', 'BTCB/USDT', 'BNB/USDT']);
   });
 });
 
@@ -108,6 +110,31 @@ describe('chainMatrix', () => {
   it('ties share a rank', () => {
     expect(rankOf(2, [2, 2, 5])).toBe(1);
     expect(rankOf(5, [2, 2, 5])).toBe(3);
+  });
+});
+
+describe('venueWindowMatrix — where a VENUE usually sits', () => {
+  const tick = (a1: number | null) => venueCells([
+    ...(a1 == null ? [q('a1', 'arbitrum', 'buy', null), q('a1', 'arbitrum', 'sell', null)] : both('a1', 'arbitrum', a1, a1 + 2)),
+    ...both('b1', 'base', 5, 5),
+  ]);
+  it('is the median of the venue\'s own cell cost, with the sides alongside', () => {
+    const m = venueWindowMatrix([tick(1), tick(9), tick(9)], [1000]);
+    const key = Object.keys(m).find((k) => k.startsWith('a1|'))!;
+    expect(m[key][1000]).toMatchObject({ cost: 10, buyCost: 9, sellCost: 11, filled: 3, total: 3 });
+  });
+  it('best and worst take the lowest and highest cost, and need only one snapshot', () => {
+    const ticks = [tick(1), tick(null), tick(null), tick(null), tick(9)];
+    const key = (m: Record<string, unknown>) => Object.keys(m).find((k) => k.startsWith('a1|'))!;
+    const best = venueWindowMatrix(ticks, [1000], 'best'), worst = venueWindowMatrix(ticks, [1000], 'worst');
+    expect(best[key(best)][1000]).toMatchObject({ cost: 2, filled: 2, total: 5 });
+    expect(worst[key(worst)][1000]).toMatchObject({ cost: 10, filled: 2, total: 5 });
+  });
+  it('has no value under half coverage, and still reports the coverage', () => {
+    const m = venueWindowMatrix([tick(3), tick(null), tick(null), tick(null), tick(3)], [1000]);
+    const key = Object.keys(m).find((k) => k.startsWith('a1|'))!;
+    expect(m[key][1000]).toMatchObject({ cost: null, filled: 2, total: 5 });
+    expect(m[Object.keys(m).find((k) => k.startsWith('b1|'))!][1000].cost).toBe(5);
   });
 });
 

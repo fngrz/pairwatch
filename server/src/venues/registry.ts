@@ -3,6 +3,7 @@ import type { VenueAdapter, ReferenceRegistry } from './adapter.js';
 import { createUniswapV3Adapter } from './uniswap-v3.js';
 import { createUniswapV4Adapter } from './uniswap-v4.js';
 import { createAerodromeAdapter } from './aerodrome.js';
+import { createPancakeV3Adapter } from './pancake-v3.js';
 import { createRialtoAdapter } from './rialto.js';
 import { createOrcaJupAdapter } from './orca-jup.js';
 import { createRaydiumJupAdapter } from './raydium-jup.js';
@@ -16,6 +17,9 @@ import { createTesseraAdapter } from './tessera.js';
 // import { createRaydiumAdapter } from './raydium.js';
 // import { createPhoenixAdapter } from './phoenix.js';
 import { createReferenceRegistry } from './reference.js';
+import { createAggregatorAdapter } from './aggregator/engine.js';
+import { kyberswap } from './aggregator/kyberswap.js';
+import { zeroex } from './aggregator/zeroex.js';
 
 /**
  * The venue registry — the ONE place venues are wired in.
@@ -39,6 +43,15 @@ const ALL_ADAPTERS: VenueAdapter[] = [
   createUniswapV3Adapter('robinhood'),
   createUniswapV4Adapter('robinhood'),
   createRialtoAdapter(),
+  // Aggregators — what a trader gets by sending the size to a router. One
+  // venue per source per chain (venues/aggregator/).
+  createAggregatorAdapter(kyberswap, 'arbitrum'),
+  createAggregatorAdapter(kyberswap, 'base'),
+  createAggregatorAdapter(kyberswap, 'robinhood'),
+  createAggregatorAdapter(kyberswap, 'bsc'),
+  createAggregatorAdapter(zeroex, 'arbitrum'),
+  createAggregatorAdapter(zeroex, 'base'),
+  createAggregatorAdapter(zeroex, 'bsc'),
   // Solana (all via Jupiter)
   createOrcaJupAdapter(),
   createRaydiumJupAdapter(),
@@ -47,11 +60,14 @@ const ALL_ADAPTERS: VenueAdapter[] = [
   createSolFiAdapter(),
   createBisonFiAdapter(),
   createTesseraAdapter(),
-  // BNB Chain — out of the v1 comparison (its USDC pools are thin: hundreds
-  // of bps at $1k on 2026-11-25; the chain's depth is in USDT pairs, which are
-  // not registered). Adapters stay on disk for re-enablement.
+  // BNB Chain — quoted in USDT (its USDC pools are thin: hundreds of bps at
+  // $1k on 2026-11-25; the chain's depth is in USDT pairs).
+  createPancakeV3Adapter('bsc'),
+  // Uniswap v3 on BNB Chain is out (user decision 2026-11-27): its pools are
+  // too thin to be a real venue there — hundreds of bps from $5k up, and its
+  // ETH pool cannot price $25k+ at all — so it only dragged the charts' scale.
+  // The adapter still supports the chain; re-enable with this line.
   // createUniswapV3Adapter('bsc'),
-  // createPancakeV3Adapter('bsc'),
   // Solana direct-SDK adapters — replaced by the Jupiter-quoted ones above
   // createOrcaAdapter(),
   // createRaydiumAdapter(),

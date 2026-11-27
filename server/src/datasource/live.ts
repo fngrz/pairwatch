@@ -2,7 +2,7 @@ import { BaseSource, type TickCapture } from './index.js';
 import {
   MARKETS, SIZES_USD, ASSETS, CHAINS, SIM_DIVERGENCE_BPS, pairsOnChain,
   type ChainId, type DataSourceMode, type MarketState, type QuoteSnapshot, type QuoteRow, type ChainStatus,
-  type SnapshotQuote, type TickChain,
+  type SnapshotQuote, type TickChain, type RefDetail,
 } from '@shared';
 import { config } from '../config.js';
 import { allChains, pinClient, type ChainContext } from '../chain/rpc.js';
@@ -15,6 +15,20 @@ import { readGasPricing, type GasPricing } from '../chain/gas.js';
 import { annotateCex } from '../util.js';
 import { ADAPTERS, REFERENCES, venueMeta, validateRegistry } from '../venues/registry.js';
 import type { AdapterContext, QuoteMiss, SwapIntent, VenueAdapter } from '../venues/adapter.js';
+
+/** how long a chain's head read (block, timestamp, gas price) may take before
+ *  the chain is recorded as down for the tick. */
+const HEAD_READ_LIMIT_MS = 20_000;
+
+/** `p`, or a rejection after `ms`. An RPC client is not guaranteed to time out
+ *  on its own (seen 2026-11-27: a head read that never answered held a tick
+ *  open past its limit and blocked the next one) — nothing a tick awaits may
+ *  be unbounded. */
+export function within<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const limit = new Promise<never>((_, rej) => { timer = setTimeout(() => rej(new Error(`${what}: no answer in ${Math.round(ms / 1000)}s`)), ms); });
+  return Promise.race([p, limit]).finally(() => { if (timer) clearTimeout(timer); });
+}
 
 /** Reference-feed starvation lifecycle for the base assets.
  *
@@ -380,43 +394,104 @@ export class LiveDataSource extends BaseSource {
    * One snapshot of every chain. Two things are read ONCE and shared by every
    * venue, so rows of one tick are comparable with each other:
    *
-   *  - the CEX reference: every pair mid (and asset USD price, for sizing) is
-   *    frozen here and handed to adapters as their pricer;
-   *  - each EVM chain's head: the block number read at the start is pinned
-   *    onto the client the chain's adapters get (pinClient), so all their
-   *    multicalls and eth_calls read that one block.
+   *  - each chain's head: the block number read at the start is pinned onto
+   *    the client the chain's adapters get (pinClient), so all their
+   *    multicalls and eth_calls read that one block;
+   *  - the CEX reference AT THAT BLOCK'S TIMESTAMP: the composite (Binance +
+   *    Coinbase) is looked up in the per-second record at the block's own
+   *    time, frozen, and handed to the chain's adapters as their pricer. The
+   *    question each row answers is "how far was the on-chain price from the
+   *    reference at the same moment" — so the reference is per chain, not per
+   *    tick.
    *
    * Jupiter/Rialto are HTTP APIs and cannot be pinned; their rows carry
-   * method 'api_quote' and no block number. The reference is read before any
-   * chain, so a slow venue's price is up to its fetch time newer than the mid
-   * it is measured against (docs/eq-dashboard-plan.md §8: reference timing).
+   * method 'api_quote' and no block number, and each is measured against the
+   * reference at the QUOTE'S own timestamp.
    */
   async collectTick(tickTs: number, deadlineAt: number): Promise<TickCapture> {
-    await this.reviveChains();
+    await within(this.reviveChains(), HEAD_READ_LIMIT_MS, 'reviving dead chains').catch(() => undefined);
 
+    // a tick collected right at boot must not run before the reference feeds
+    // have a price (seen 2026-11-27: every pair on three chains stored as
+    // `no_reference`). Give them a few seconds; a feed that is really down
+    // still degrades to the other source, or to no_reference, after that.
+    for (let waited = 0; waited < 15_000 && MARKETS.some((m) => REFERENCES.refForPair(m)?.status !== 'ok'); waited += 500) {
+      await new Promise((r) => setTimeout(r, 500));
+    }
     const refReadAt = Date.now();
-    const mids = new Map<string, number>(MARKETS.map((m) => [m, REFERENCES.midForPair(m)]));
-    const usd = new Map<string, number>(Object.keys(ASSETS).map((k) => [k, REFERENCES.assetUsd(k)]));
-    const pricer = new UsdPricer((k) => usd.get(k) ?? 0, (m) => mids.get(m) ?? 0);
-
     const chainIds = [...new Set(ADAPTERS.map((a) => a.chain))];
-    const results = await Promise.all(chainIds.map((id) => this.collectChain(id, tickTs, deadlineAt, pricer, mids)));
+    // backstop: whatever a chain awaits, it answers by the tick's limit (+ a
+    // grace period for the simulations and row building) or is recorded down.
+    const results = await Promise.all(chainIds.map((id) =>
+      within(this.collectChain(id, tickTs, deadlineAt), Math.max(0, deadlineAt - Date.now()) + 60_000, `${id} collection`)
+        .catch((e) => this.chainFailed(id, `no answer from the chain before the tick time limit (${briefError(e)})`))));
+    this.noteReferenceHealth(results.map((r) => r.chain));
     return { refReadAt, chains: results.map((r) => r.chain), rows: results.flatMap((r) => r.rows) };
   }
 
+  /** every expected row of a chain, failed for one shared reason. */
+  private chainFailed(id: ChainId, reason: string): { chain: TickChain; rows: SnapshotQuote[] } {
+    const { mids } = this.freezeReference();
+    const markets = pairsOnChain(id), sizes = config.sizesUsd;
+    return {
+      chain: { chain: id, blockNumber: null, blockTs: null, status: 'rpc_down', reason, rpcCalls: null },
+      rows: ADAPTERS.filter((a) => a.chain === id).flatMap((a) => a.venues().flatMap((venue) => toSnapshotRows({
+        venue, chain: id, method: a.method ?? 'quoter', markets, sizes, rows: [], misses: [], error: reason, mids, blockNumber: null,
+      }))),
+    };
+  }
+
+  /** the frozen reference for one moment: every market's composite (with its
+   *  provenance) and every asset's USD price. `atTs` undefined = live. */
+  private freezeReference(atTs?: number): { refs: Map<string, RefDetail>; mids: Map<string, number>; pricer: UsdPricer } {
+    const refs = new Map<string, RefDetail>();
+    for (const m of MARKETS) { const r = REFERENCES.refForPair(m, atTs); if (r) refs.set(m, r); }
+    const mids = new Map<string, number>(MARKETS.map((m) => [m, refs.get(m)?.mid ?? 0]));
+    const usd = new Map<string, number>(Object.keys(ASSETS).map((k) => [k, REFERENCES.assetUsdAt(k, atTs)]));
+    return { refs, mids, pricer: new UsdPricer((k) => usd.get(k) ?? 0, (m) => mids.get(m) ?? 0) };
+  }
+
+  /** market → the degraded status last announced (absent = healthy). */
+  private refDegraded = new Map<string, RefDetail['status']>();
+  /** a reference formed from one source, or from two that disagree, is still a
+   *  reference — but it must be said, and its recovery announced. */
+  private noteReferenceHealth(chains: readonly TickChain[]): void {
+    const worst = new Map<string, RefDetail>();
+    for (const c of chains) for (const [m, r] of Object.entries(c.refs ?? {})) {
+      const cur = worst.get(m);
+      if (!cur || (cur.status === 'ok' && r.status !== 'ok')) worst.set(m, r);
+    }
+    for (const [m, r] of worst) {
+      const was = this.refDegraded.get(m);
+      if (r.status === 'ok') {
+        if (was) { this.refDegraded.delete(m); this.note('reference.recovered', `${m}: Binance and Coinbase both live and in agreement again`); }
+        continue;
+      }
+      if (was === r.status) continue;
+      this.refDegraded.set(m, r.status);
+      const div = r.binance && r.coinbase ? (Math.abs(r.binance - r.coinbase) / ((r.binance + r.coinbase) / 2)) * 1e4 : 0;
+      this.note('reference.degraded', r.status === 'single'
+        ? `${m}: reference is ${r.binance ? 'Binance' : 'Coinbase'} only — ${r.binance ? 'Coinbase' : 'Binance'} has no mid`
+        : `${m}: Binance and Coinbase disagree by ${div.toFixed(1)} bps (limit ${config.refDivergenceBps}) — Binance used`);
+    }
+  }
+
   private async collectChain(
-    id: ChainId, tickTs: number, deadlineAt: number, pricer: UsdPricer, mids: ReadonlyMap<string, number>,
+    id: ChainId, tickTs: number, deadlineAt: number,
   ): Promise<{ chain: TickChain; rows: SnapshotQuote[] }> {
     const adapters = ADAPTERS.filter((a) => a.chain === id);
     const markets = pairsOnChain(id);
     const sizes = config.sizesUsd;
     /** every venue of the chain failed for one shared reason. */
-    const allFailed = (status: TickChain['status'], reason: string, blockNumber: number | null = null, blockTs: number | null = null, rpcCalls: number | null = null) => ({
-      chain: { chain: id, blockNumber, blockTs, status, reason, rpcCalls },
-      rows: adapters.flatMap((a) => a.venues().flatMap((venue) => toSnapshotRows({
-        venue, chain: id, method: a.method ?? 'quoter', markets, sizes, rows: [], misses: [], error: reason, mids, blockNumber: null,
-      }))),
-    });
+    const allFailed = (status: TickChain['status'], reason: string, blockNumber: number | null = null, blockTs: number | null = null, rpcCalls: number | null = null) => {
+      const live = this.freezeReference(); // no block to align to: the live reference
+      return {
+        chain: { chain: id, blockNumber, blockTs, status, reason, rpcCalls },
+        rows: adapters.flatMap((a) => a.venues().flatMap((venue) => toSnapshotRows({
+          venue, chain: id, method: a.method ?? 'quoter', markets, sizes, rows: [], misses: [], error: reason, mids: live.mids, blockNumber: null,
+        }))),
+      };
+    };
 
     const evm = this.liveChains.find((c) => c.id === id);
     const sol = id === 'solana' ? this.solanaCtx : undefined;
@@ -428,27 +503,38 @@ export class LiveDataSource extends BaseSource {
     let blockTs: number | null = null;
     let gas: GasPricing | undefined;
     let flatGasUsd: number | undefined;
+    let ref = this.freezeReference();
+    let refTs: number | null = null;
     try {
       if (evm) {
-        blockNumber = await evm.client.getBlockNumber({ cacheTime: 0 });
-        const block = await evm.client.getBlock({ blockNumber }).catch(() => null);
+        blockNumber = await within(evm.client.getBlockNumber({ cacheTime: 0 }), HEAD_READ_LIMIT_MS, 'head block read');
+        const block = await within(evm.client.getBlock({ blockNumber }), HEAD_READ_LIMIT_MS, 'block read').catch(() => null);
         blockTs = block ? Number(block.timestamp) * 1000 : null;
+        // the reference AT this block's timestamp (live when the block has none)
+        refTs = blockTs ?? Date.now();
+        ref = this.freezeReference(refTs);
+        const pricer = ref.pricer;
         // gas is priced at the SAME pinned block as the quotes it is added to
         const nativeUsd = CHAINS[id].nativeSymbol === 'ETH' ? pricer.usdPerToken('WETH') : pricer.usdPerToken(`W${CHAINS[id].nativeSymbol}`);
-        gas = await readGasPricing(pinClient(evm.client, blockNumber), id, block?.baseFeePerGas, nativeUsd).catch(() => undefined);
+        gas = await within(readGasPricing(pinClient(evm.client, blockNumber), id, block?.baseFeePerGas, nativeUsd), HEAD_READ_LIMIT_MS, 'gas price read').catch(() => undefined);
         if (gas?.l1Error) this.noteOnce('venue.api.degraded', `[${id}] L1 data fee unreadable (${scrubNote(gas.l1Error)}) — gas is priced without it`);
       } else {
         // Solana: the protocol's flat signature fee (5,000 lamports). Priority
         // fees are market-set and NOT included.
-        flatGasUsd = 5000e-9 * pricer.usdPerToken('WSOL');
-        const slot = await sol!.getSlot();
+        const slot = await within(sol!.getSlot(), HEAD_READ_LIMIT_MS, 'slot read');
         blockNumber = BigInt(slot);
-        blockTs = await sol!.conn().getBlockTime(slot).then((t) => (t ? t * 1000 : null)).catch(() => null);
+        blockTs = await within(sol!.conn().getBlockTime(slot), HEAD_READ_LIMIT_MS, 'slot time read').then((t) => (t ? t * 1000 : null)).catch(() => null);
+        refTs = blockTs ?? Date.now();
+        ref = this.freezeReference(refTs);
+        flatGasUsd = 5000e-9 * ref.pricer.usdPerToken('WSOL');
       }
     } catch (e) {
       return allFailed('rpc_down', `RPC down at this tick (${briefError(e)})`);
     }
     this.blockByChain.set(id, Number(blockNumber));
+    const { pricer, mids } = ref;
+    /** an API quote has no block: its reference is the one at its own timestamp. */
+    const midAt = (market: string, ts: number): number => REFERENCES.refForPair(market, ts)?.mid ?? 0;
 
     const failed: string[] = [];
     const quoted = await Promise.all(adapters.map(async (a) => {
@@ -487,6 +573,7 @@ export class LiveDataSource extends BaseSource {
         venue, chain: id, method: a.method ?? 'quoter', markets, sizes,
         rows: rows.filter((r) => r.venueId === venue.id), misses, error,
         darkReason: this.darkReason(venue.id), mids, blockNumber: pinned,
+        ...((a.method ?? 'quoter') === 'api_quote' ? { midAt } : {}),
         gas, sims: sims.get(a), ...(flatGasUsd !== undefined && flatGasUsd > 0 ? { flatGasUsd } : {}),
       }));
     });
@@ -497,6 +584,8 @@ export class LiveDataSource extends BaseSource {
         status: failed.length ? 'partial' : 'ok',
         reason: failed.length ? `no answer from ${failed.join(', ')}` : null,
         rpcCalls: evm ? evm.rpcCalls() - calls0 : null,
+        refTs,
+        refs: Object.fromEntries(markets.flatMap((m) => { const r = ref.refs.get(m); return r ? [[m, r] as const] : []; })),
       },
       rows: perAdapter.flat(),
     };

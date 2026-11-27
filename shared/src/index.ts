@@ -69,7 +69,9 @@ export interface VenueMeta {
   name: string;
   /** venue color per theme — the single source of truth for line/bar/swatch color. */
   color: { light: string; dark: string };
-  kind: 'amm' | 'propamm' | 'clob' | 'vault' | 'cex';
+  /** 'aggregator' = a router that splits one trade across venues (KyberSwap,
+   *  0x): its row is what a trader gets by sending the size to it. */
+  kind: 'amm' | 'propamm' | 'aggregator' | 'clob' | 'vault' | 'cex';
   role: 'venue' | 'reference' | 'baseline';
   /** which chain this venue lives on (absent for CEX references). */
   chain?: ChainId;
@@ -109,8 +111,15 @@ export const TOKENS: Record<string, TokenInfo> = {
     deployments: {
       arbitrum: { address: '0xaf88d065e77c8cC2239327C5EDb3A432268e5831', decimals: 6 }, // Circle-native
       base: { address: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913', decimals: 6 },     // Circle-native
-      bsc: { address: '0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d', decimals: 18 },     // Binance-Peg
       solana: { address: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v', decimals: 6 }, // Circle-native
+    },
+  },
+  USDT: {
+    // BNB Chain's depth is in USDT pairs (its USDC pools are thin), so BSC is
+    // measured in USDT terms. No `usdtCross`: the Binance books ARE USDT.
+    symbol: 'USDT', stable: true,
+    deployments: {
+      bsc: { address: '0x55d398326f99059fF775485246999027B3197955', decimals: 18 },     // Binance-Peg BSC-USD
     },
   },
   USDG: {
@@ -216,8 +225,10 @@ export const PAIRS: Pair[] = [
   { symbol: 'ETH/USDG', base: 'ETH', quote: 'USDG' },
   { symbol: 'WBTC/USDC', base: 'BTC', quote: 'USDC' },
   { symbol: 'cbBTC/USDC', base: 'BTC', quote: 'USDC', wrapBasisOverride: '' },
-  { symbol: 'BTCB/USDC', base: 'BTC', quote: 'USDC', wrapBasisOverride: '' },
-  { symbol: 'BNB/USDC', base: 'BNB', quote: 'USDC' },
+  // BNB Chain is quoted in USDT (user decision 2026-11-26)
+  { symbol: 'ETH/USDT', base: 'ETH', quote: 'USDT' },
+  { symbol: 'BTCB/USDT', base: 'BTC', quote: 'USDT', wrapBasisOverride: '' },
+  { symbol: 'BNB/USDT', base: 'BNB', quote: 'USDT' },
   { symbol: 'SOL/USDC', base: 'SOL', quote: 'USDC' },
 ];
 
@@ -268,6 +279,10 @@ export const SIZES_USD = [10, 100, 1000, 5000, 10000, 25000, 50000, 100000] as c
 // Quotes (Execution view)
 // ──────────────────────────────────────────────────────────────────────────
 
+/** One path of an aggregator's route: the venue(s) it crosses, as the
+ *  aggregator names them, and the share of the trade's input it carries. */
+export interface RouteShare { venue: string; share: number }
+
 /** One realized quote for (venue, market, size). bid/ask are in bps vs the
  *  pair's CEX BBO mid; px is quote-per-base (stable per base asset). */
 export interface QuoteRow {
@@ -290,6 +305,9 @@ export interface QuoteRow {
    *  (QuoterV2/V4Quoter `gasEstimate`). Absent when the venue reports none. */
   gasAsk?: number;
   gasBid?: number;
+  /** aggregator rows: where each side's input was routed. */
+  routeAsk?: RouteShare[];
+  routeBid?: RouteShare[];
   /** QUOTE FIDELITY (API-quoted venues only): last measured divergence between
    *  the venue's quoted output and a full transaction SIMULATION of that quote,
    *  in bps — positive = the simulated fill delivered less than the quote
@@ -348,7 +366,7 @@ export type NoteCode =
   | 'venue.foreign' | 'venue.api.degraded'
   | 'venue.sim.divergence' | 'venue.sim.recovered' | 'venue.sim.unavailable'
   // CEX reference feeds
-  | 'reference.starved' | 'reference.recovered'
+  | 'reference.starved' | 'reference.recovered' | 'reference.degraded'
   // the data source itself
   | 'source.sim' | 'chain.down' | 'chain.recovered'
   // the 15-minute snapshot collector
@@ -362,7 +380,7 @@ export const NOTE_LEVEL: Record<NoteCode, NoteLevel> = {
   'venue.verify.divergence': 'warn', 'venue.verify.recovered': 'info', 'venue.verify.unavailable': 'warn',
   'venue.foreign': 'warn', 'venue.api.degraded': 'warn',
   'venue.sim.divergence': 'warn', 'venue.sim.recovered': 'info', 'venue.sim.unavailable': 'warn',
-  'reference.starved': 'warn', 'reference.recovered': 'info',
+  'reference.starved': 'warn', 'reference.recovered': 'info', 'reference.degraded': 'warn',
   'source.sim': 'info', 'chain.down': 'warn', 'chain.recovered': 'info',
   'tick.complete': 'info', 'tick.failed': 'warn',
 };
@@ -468,6 +486,8 @@ export interface SnapshotQuote {
   method: QuoteMethod;
   status: QuoteStatus;
   reason: string | null;
+  /** aggregator rows: the route this side took (path → share of input). */
+  route?: RouteShare[] | null;
 }
 
 export interface TickInfo {
@@ -481,6 +501,17 @@ export interface TickInfo {
   refReadAt: number | null;
 }
 
+/** How one market's reference mid was formed at one moment: the composite and
+ *  the per-source pair-terms mids behind it (null = that source had none). */
+export interface RefDetail {
+  mid: number;
+  binance: number | null;
+  coinbase: number | null;
+  /** ok = both sources, in agreement · single = one source only ·
+   *  diverged = they disagree beyond the threshold, Binance used. */
+  status: 'ok' | 'single' | 'diverged';
+}
+
 export interface TickChain {
   chain: ChainId;
   /** EVM block number, or the Solana slot. */
@@ -490,6 +521,10 @@ export interface TickChain {
   reason: string | null;
   /** JSON-RPC requests this chain's tick cost. */
   rpcCalls: number | null;
+  /** the moment the chain's reference was read AT — its block's timestamp. */
+  refTs?: number | null;
+  /** per market, how the reference at `refTs` was formed. */
+  refs?: Record<string, RefDetail> | null;
 }
 
 export interface SnapshotResponse {
@@ -777,6 +812,72 @@ export function windowMatrix(
 }
 
 /** GET /api/matrix — the windowed chain cost matrix for one product. */
+/** One venue × size over a window of snapshots. */
+export interface VenueWindowCell {
+  /** median cell cost over the snapshots the venue filled; null under half coverage. */
+  cost: number | null;
+  /** medians of each side over the same snapshots (gas included). */
+  buyCost: number | null;
+  sellCost: number | null;
+  /** snapshots in which the venue filled this size / snapshots in the window. */
+  filled: number;
+  total: number;
+}
+/** keyed `${venueId}|${market}` → size → cell. */
+export type VenueMatrix = Record<string, Record<number, VenueWindowCell>>;
+
+/**
+ * The per-venue counterpart of `windowMatrix`: for each venue × market × size,
+ * the MEDIAN cell cost over a window of snapshots — where the venue usually
+ * sits, not its best moment. Same coverage rule: a venue that filled a size
+ * in under half the window's snapshots has no value there.
+ */
+export type WindowStat = 'median' | 'best' | 'worst';
+export function venueWindowMatrix(ticks: readonly (readonly VenueCell[])[], sizes: readonly number[], stat: WindowStat = 'median'): VenueMatrix {
+  // median: where the venue usually sits (needs half coverage to mean anything).
+  // best / worst: its lowest / highest cost in the window (one snapshot is enough).
+  const pick = (xs: number[]): number => (stat === 'median' ? percentile(xs, 0.5) : stat === 'best' ? Math.min(...xs) : Math.max(...xs));
+  const total = ticks.length;
+  const acc = new Map<string, Map<number, { cost: number[]; buy: number[]; sell: number[] }>>();
+  for (const cells of ticks) {
+    for (const c of cells) {
+      const key = `${c.venueId}|${c.market}`;
+      let bySize = acc.get(key);
+      if (!bySize) { bySize = new Map(); acc.set(key, bySize); }
+      let a = bySize.get(c.sizeUsd);
+      if (!a) { a = { cost: [], buy: [], sell: [] }; bySize.set(c.sizeUsd, a); }
+      if (c.cellCost == null) continue;
+      a.cost.push(c.cellCost);
+      if (c.buyCost != null) a.buy.push(c.buyCost);
+      if (c.sellCost != null) a.sell.push(c.sellCost);
+    }
+  }
+  const out: VenueMatrix = {};
+  for (const [key, bySize] of acc) {
+    out[key] = {};
+    for (const size of sizes) {
+      const a = bySize.get(size) ?? { cost: [], buy: [], sell: [] };
+      const enough = a.cost.length > 0 && (stat !== 'median' || a.cost.length * 2 >= total);
+      out[key][size] = {
+        cost: enough ? pick(a.cost) : null,
+        buyCost: enough && a.buy.length ? pick(a.buy) : null,
+        sellCost: enough && a.sell.length ? pick(a.sell) : null,
+        filled: a.cost.length, total,
+      };
+    }
+  }
+  return out;
+}
+
+export interface VenueMatrixResponse {
+  market: string;
+  from: number;
+  to: number;
+  /** complete snapshots in the window. */
+  ticks: number;
+  venues: VenueMatrix;
+}
+
 export interface MatrixResponse {
   market: string;
   from: number;

@@ -64,6 +64,7 @@ const SINCE: Partial<Record<ChainId, string>> = {
 interface PancakeMarket {
   market: string;
   fee: number;           // tier in pips
+  pool: `0x${string}`;   // the pool itself — the swap simulation trades against it directly
   feeBps: number;        // tier in bps (2500 pips → 25)
   base: { addr: `0x${string}`; dec: number; tok: string };
   quote: { addr: `0x${string}`; dec: number; tok: string };
@@ -146,6 +147,14 @@ export function createPancakeV3Adapter(chain: ChainId): VenueAdapter {
       const probeRes = probeCalls.length
         ? await client.multicall({ contracts: probeCalls.map(({ _e, _side, _in, ...c }) => c) as any, allowFailure: true })
         : [];
+      // same hazard as in quote(): one gas-hungry probe fails its whole batch,
+      // which would leave the tier choice to raw liquidity. Re-ask failures singly.
+      await Promise.all(probeRes.map(async (r, i) => {
+        if (r.status === 'success') return;
+        const { _e, _side, _in, ...call } = probeCalls[i];
+        const solo = await client.multicall({ contracts: [call] as any, allowFailure: true }).catch(() => undefined);
+        if (solo?.[0]) (probeRes as unknown[])[i] = solo[0];
+      }));
       const spreadByPool = new Map<`0x${string}`, { ask?: number; bid?: number }>();
       probeCalls.forEach((c, i) => {
         const r = probeRes[i];
@@ -157,7 +166,7 @@ export function createPancakeV3Adapter(chain: ChainId): VenueAdapter {
         else s.bid = (Number(amountOut) / 10 ** c._e.cand.quote.dec) / c._in;
         spreadByPool.set(c._e.pool, s);
       });
-      const best = new Map<string, { cand: Cand; score: number }>();
+      const best = new Map<string, { cand: Cand; pool: `0x${string}`; score: number }>();
       const liqOf = new Map(live.map((e, _i) => [e.pool, 0n]));
       existing.forEach((e, i) => { if (liqRes[i].status === 'success') liqOf.set(e.pool, liqRes[i].result as bigint); });
       for (const e of live) {
@@ -168,22 +177,22 @@ export function createPancakeV3Adapter(chain: ChainId): VenueAdapter {
           ? s.ask / s.bid
           : 1e9 - Number((liqOf.get(e.pool) ?? 0n) / 10n ** 6n);
         const cur = best.get(e.cand.market);
-        if (!cur || score < cur.score) best.set(e.cand.market, { cand: e.cand, score });
+        if (!cur || score < cur.score) best.set(e.cand.market, { cand: e.cand, pool: e.pool, score });
       }
-      const next = [...best.values()].map(({ cand }) => ({
-        market: cand.market, fee: cand.fee, feeBps: cand.fee / 100,
+      const next = [...best.values()].map(({ cand, pool }) => ({
+        market: cand.market, fee: cand.fee, pool, feeBps: cand.fee / 100,
         base: cand.base, quote: cand.quote,
       }));
       // merge-safe: only replace when discovery succeeded end-to-end (it did if
       // we got here); a transient multicall failure throws before this line.
       markets = next;
-      ctx.note('venue.discovery', `PancakeSwap v3 (${chain}): ${markets.length} pool(s) (best tier per pair)`);
+      ctx.note('venue.discovery', `PancakeSwap v3 (${chain}): ${markets.length} pool(s) (best tier per pair) — ${markets.map((m) => `${m.market}@${m.fee}`).join(', ')}`);
     },
 
     async quote(ctx: AdapterContext, sizesUsd: readonly number[]): Promise<QuoteRow[]> {
       const client = evmClient(ctx);
       if (!markets.length) return [];
-      type Leg = { m: PancakeMarket; size: number; side: 'buy' | 'sell'; inHuman: number };
+      type Leg = { m: PancakeMarket; size: number; side: 'buy' | 'sell'; inHuman: number; amountIn: bigint };
       const legs: Leg[] = [];
       const calls: any[] = [];
       for (const m of markets) {
@@ -193,15 +202,25 @@ export function createPancakeV3Adapter(chain: ChainId): VenueAdapter {
           const quoteIn = ctx.pricer.tokenForUsd(m.quote.tok, size);
           const baseIn = ctx.pricer.tokenForUsd(m.base.tok, size);
           if (quoteIn <= 0 || baseIn <= 0) continue;
-          legs.push({ m, size, side: 'buy', inHuman: quoteIn });
-          calls.push({ address: dep.quoterV2, abi: quoterAbi, functionName: 'quoteExactInputSingle', args: [{ tokenIn: m.quote.addr, tokenOut: m.base.addr, amountIn: BigInt(Math.round(quoteIn * 10 ** m.quote.dec)), fee: m.fee, sqrtPriceLimitX96: 0n }] });
-          legs.push({ m, size, side: 'sell', inHuman: baseIn });
-          calls.push({ address: dep.quoterV2, abi: quoterAbi, functionName: 'quoteExactInputSingle', args: [{ tokenIn: m.base.addr, tokenOut: m.quote.addr, amountIn: BigInt(Math.round(baseIn * 10 ** m.base.dec)), fee: m.fee, sqrtPriceLimitX96: 0n }] });
+          const quoteAmt = BigInt(Math.round(quoteIn * 10 ** m.quote.dec)), baseAmt = BigInt(Math.round(baseIn * 10 ** m.base.dec));
+          legs.push({ m, size, side: 'buy', inHuman: quoteIn, amountIn: quoteAmt });
+          calls.push({ address: dep.quoterV2, abi: quoterAbi, functionName: 'quoteExactInputSingle', args: [{ tokenIn: m.quote.addr, tokenOut: m.base.addr, amountIn: quoteAmt, fee: m.fee, sqrtPriceLimitX96: 0n }] });
+          legs.push({ m, size, side: 'sell', inHuman: baseIn, amountIn: baseAmt });
+          calls.push({ address: dep.quoterV2, abi: quoterAbi, functionName: 'quoteExactInputSingle', args: [{ tokenIn: m.base.addr, tokenOut: m.quote.addr, amountIn: baseAmt, fee: m.fee, sqrtPriceLimitX96: 0n }] });
         }
       }
       if (!calls.length) return [];
       // quoter sims are gas-heavy — keep each aggregate comfortably under call caps
       const qRes = await client.multicall({ contracts: calls, allowFailure: true, batchSize: 4096 });
+      // One gas-hungry quote (a thin pool crossing hundreds of ticks: 22M gas
+      // seen on BNB Chain) can exhaust the node's eth_call gas cap and take its
+      // whole aggregate down with it, failing every leg that shared the batch.
+      // Re-ask each failed leg on its own before believing it.
+      await Promise.all(qRes.map(async (r, i) => {
+        if (r.status === 'success') return;
+        const solo = await client.multicall({ contracts: [calls[i]], allowFailure: true }).catch(() => undefined);
+        if (solo?.[0]) (qRes as unknown[])[i] = solo[0];
+      }));
       // an all-failed round still walks the legs below, so each records its revert
       reportOutage(ctx, qRes);
 
@@ -237,6 +256,11 @@ export function createPancakeV3Adapter(chain: ChainId): VenueAdapter {
         }
         if (l.side === 'buy') { row.askBps = bps; row.askPx = px; row.gasAsk = Number(gasEstimate); }
         else { row.bidBps = bps; row.bidPx = px; row.gasBid = Number(gasEstimate); }
+        // the pool is a Uniswap-v3 fork: the executor's v3 path swaps against it directly
+        ctx.swap?.({
+          market: l.m.market, sizeUsd: l.size, side: l.side, quotedOut: amountOut,
+          leg: { kind: 'v3', pool: l.m.pool, amountIn: l.amountIn, tokenIn: l.side === 'buy' ? l.m.quote.addr : l.m.base.addr, tokenOut: l.side === 'buy' ? l.m.base.addr : l.m.quote.addr },
+        });
       }
       const rows = [...rowByKey.values()];
       for (const row of rows) {

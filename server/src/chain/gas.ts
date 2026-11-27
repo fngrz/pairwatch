@@ -69,7 +69,9 @@ function representativeSwapCalldata(chain: ChainId): `0x${string}` {
 
 /** `client` must already be pinned to the tick's block. */
 export async function readGasPricing(client: PublicClient, chain: ChainId, baseFeePerGas: bigint | null | undefined, nativeUsd: number): Promise<GasPricing> {
-  const weiPerGas = baseFeePerGas ?? (await client.getGasPrice());
+  // BNB Chain reports a base fee of ZERO (its fee is all priority price), which
+  // would price every swap as free — fall back to the node's gas price there.
+  const weiPerGas = baseFeePerGas != null && baseFeePerGas > 0n ? baseFeePerGas : await client.getGasPrice();
   const data = representativeSwapCalldata(chain);
   let calldataGas = 0;
   for (let i = 2; i < data.length; i += 2) calldataGas += data.slice(i, i + 2) === '00' ? 4 : 16;

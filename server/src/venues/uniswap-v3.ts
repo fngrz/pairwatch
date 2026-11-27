@@ -154,6 +154,14 @@ export function createUniswapV3Adapter(chain: ChainId): VenueAdapter {
       const probeRes = probeCalls.length
         ? await client.multicall({ contracts: probeCalls.map(({ _e, _side, _in, ...c }) => c) as any, allowFailure: true })
         : [];
+      // same hazard as in quote(): one gas-hungry probe fails its whole batch,
+      // which would leave the tier choice to raw liquidity. Re-ask failures singly.
+      await Promise.all(probeRes.map(async (r, i) => {
+        if (r.status === 'success') return;
+        const { _e, _side, _in, ...call } = probeCalls[i];
+        const solo = await client.multicall({ contracts: [call] as any, allowFailure: true }).catch(() => undefined);
+        if (solo?.[0]) (probeRes as unknown[])[i] = solo[0];
+      }));
       const spreadByPool = new Map<`0x${string}`, { ask?: number; bid?: number }>();
       probeCalls.forEach((c, i) => {
         const r = probeRes[i];
@@ -185,7 +193,7 @@ export function createUniswapV3Adapter(chain: ChainId): VenueAdapter {
       // merge-safe: only replace when discovery succeeded end-to-end (it did if
       // we got here); a transient multicall failure throws before this line.
       markets = next;
-      ctx.note('venue.discovery', `Uniswap v3 (${chain}): ${markets.length} pool(s) (deepest tier per pair)`);
+      ctx.note('venue.discovery', `Uniswap v3 (${chain}): ${markets.length} pool(s) (deepest tier per pair) — ${markets.map((m) => `${m.market}@${m.fee}`).join(', ')}`);
     },
 
     async quote(ctx: AdapterContext, sizesUsd: readonly number[]): Promise<QuoteRow[]> {
@@ -210,6 +218,15 @@ export function createUniswapV3Adapter(chain: ChainId): VenueAdapter {
       if (!calls.length) return [];
       // quoter sims are gas-heavy — keep each aggregate comfortably under call caps
       const qRes = await client.multicall({ contracts: calls, allowFailure: true, batchSize: 4096 });
+      // One gas-hungry quote (a thin pool crossing hundreds of ticks: 22M gas
+      // seen on BNB Chain) can exhaust the node's eth_call gas cap and take its
+      // whole aggregate down with it, failing every leg that shared the batch.
+      // Re-ask each failed leg on its own before believing it.
+      await Promise.all(qRes.map(async (r, i) => {
+        if (r.status === 'success') return;
+        const solo = await client.multicall({ contracts: [calls[i]], allowFailure: true }).catch(() => undefined);
+        if (solo?.[0]) (qRes as unknown[])[i] = solo[0];
+      }));
       // an all-failed round still walks the legs below, so each records its revert
       reportOutage(ctx, qRes);
 

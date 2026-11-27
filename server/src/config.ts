@@ -60,6 +60,13 @@ export const config = {
   binanceRest: env.BINANCE_REST_URL ?? 'https://data-api.binance.vision',
   binanceWs: env.BINANCE_WS_URL ?? 'wss://data-stream.binance.vision',
 
+  // Coinbase Exchange — the second reference source (public market data).
+  coinbaseRest: env.COINBASE_REST_URL ?? 'https://api.exchange.coinbase.com',
+  coinbaseWs: env.COINBASE_WS_URL ?? 'wss://ws-feed.exchange.coinbase.com',
+  /** how far apart (bps) the two reference sources may be before the
+   *  composite stops averaging them and falls back to Binance. */
+  refDivergenceBps: num('REF_DIVERGENCE_BPS', 10),
+
   /** Binance taker fee (bps) for the benchmark — default VIP9 (2.25 bps),
    *  Binance's top published spot tier (the advanced-trader benchmark). */
   binanceTakerBps: num('BINANCE_TAKER_BPS', 2.25),

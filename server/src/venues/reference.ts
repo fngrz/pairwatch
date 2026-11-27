@@ -1,16 +1,44 @@
-import type { QuoteRow, VenueMeta, Pair } from '@shared';
+import type { QuoteRow, VenueMeta, Pair, RefDetail } from '@shared';
 import { PAIRS, TOKENS, ASSETS, assetOf, pairOf, wrapBasisFor } from '@shared';
 import { config } from '../config.js';
 import { BinanceFeed } from '../binance.js';
+import { CoinbaseFeed } from '../coinbase.js';
+import { compositeRef, RefRecorder } from './ref-composite.js';
 import type { ReferenceRegistry } from './adapter.js';
 
 /** The CEX benchmark venue (role: 'reference'). The name carries its FEE TIER —
  *  an advanced-trader tier (Binance's top published spot tier), not retail. */
 const BINANCE_VENUE: VenueMeta = { id: 'binance', name: 'Binance (VIP9)', color: { light: '#B58A1B', dark: '#F0B90B' }, kind: 'cex', role: 'reference', taker: true };
 
+/** Coinbase Exchange product per base asset (USD books; USDC ≡ USD there). */
+const COINBASE_PRODUCT: Record<string, string> = { ETH: 'ETH-USD', BTC: 'BTC-USD', BNB: 'BNB-USD', SOL: 'SOL-USD' };
+/** Coinbase `<STABLE>-USD` product that converts a USD price into a stable's
+ *  terms. Absent = the stable is treated as USD itself: USDC by Coinbase's own
+ *  1:1 unified book, USDG by the same redeemability assumption the Binance
+ *  path makes for it. */
+const COINBASE_QUOTE_USD: Record<string, string> = { USDT: 'USDT-USD' };
+
+/** how long the per-second record is kept: a tick may take 5 minutes and an
+ *  API quote's own timestamp can be that old when its row is stored. */
+const RECORD_HORIZON_MS = 15 * 60_000;
+
+interface RefSample { pair: Map<string, [binance: number, coinbase: number]>; usd: Map<string, [binance: number, coinbase: number]> }
+
 /**
- * The CEX reference registry: Binance (VIP9 taker) for every tracked base
- * asset (ETH/BTC/BNB — all deep Binance spot books).
+ * The CEX reference registry.
+ *
+ * THE REFERENCE IS A COMPOSITE of two independent sources — Binance and
+ * Coinbase (ref-composite.ts: mean when they agree, the survivor when one is
+ * down, Binance when they disagree) — and it is read AT A MOMENT: every second
+ * both sources' pair-terms mids are recorded, so a tick anchors each chain to
+ * the reference at that chain's block timestamp (`refForPair(market, atTs)`).
+ *
+ * Coinbase path:  refPx(pair) = base-USD mid × wrapBasis(pair) ÷ stable-USD
+ * (USDC/USDG ÷ 1; USDT ÷ USDT-USD). Coinbase lists no WBTC book, so the wrap
+ * basis is Binance's WBTCBTC on both paths.
+ *
+ * Binance path (also the taker-walk benchmark, VIP9, for every tracked base
+ * asset — all deep Binance spot books):
  *
  * The reference for a pair is expressed IN THE PAIR'S OWN TERMS — two unit
  * conversions on top of the deep `<BASE>USDT` book, both from live CEX
@@ -38,6 +66,12 @@ export function createReferenceRegistry(): ReferenceRegistry {
   const baseSymbols = [...new Set(Object.values(ASSETS).map((a) => a.cexSymbol))];
 
   const binance = new BinanceFeed([...baseSymbols, ...crossSymbols, ...wrapSymbols]);
+  const coinbase = new CoinbaseFeed([...new Set([
+    ...Object.keys(ASSETS).map((k) => COINBASE_PRODUCT[k]).filter((s): s is string => !!s),
+    ...PAIRS.map((p) => COINBASE_QUOTE_USD[p.quote]).filter((s): s is string => !!s),
+  ])]);
+  const record = new RefRecorder<RefSample>(RECORD_HORIZON_MS);
+  let sampler: ReturnType<typeof setInterval> | undefined;
 
   /** raw USDT-terms mid of a base asset. */
   const baseUsdtMid = (base: string): number => {
@@ -66,18 +100,62 @@ export function createReferenceRegistry(): ReferenceRegistry {
     return q > 0 ? wrapFactor(pair) / q : 0;
   };
 
+  /** Binance's pair-terms mid, live (0 = unavailable). */
+  const binancePairMid = (pair: Pair): number => {
+    const mid = baseUsdtMid(pair.base);
+    const factor = pairFactor(pair);
+    return mid > 0 && factor > 0 ? mid * factor : 0;
+  };
+  /** Coinbase's base-asset USD mid, live. */
+  const coinbaseUsd = (base: string): number => {
+    const prod = COINBASE_PRODUCT[base];
+    return prod ? coinbase.mid(prod) : 0;
+  };
+  /** Coinbase's pair-terms mid, live (0 = unavailable). */
+  const coinbasePairMid = (pair: Pair): number => {
+    const usd = coinbaseUsd(pair.base);
+    if (usd <= 0) return 0;
+    const cross = COINBASE_QUOTE_USD[pair.quote];
+    const q = cross ? coinbase.mid(cross) : 1;
+    return q > 0 ? (usd * wrapFactor(pair)) / q : 0;
+  };
+  const sampleNow = (): RefSample => ({
+    pair: new Map(PAIRS.map((p) => [p.symbol, [binancePairMid(p), coinbasePairMid(p)]])),
+    usd: new Map(Object.keys(ASSETS).map((k) => [k, [baseUsdtMid(k), coinbaseUsd(k)]])),
+  });
+  /** the recorded sample for a moment, else the live one. */
+  const sampleAt = (atTs?: number): RefSample => (atTs === undefined ? undefined : record.at(atTs)) ?? sampleNow();
+  const refForPair = (market: string, atTs?: number): RefDetail | null => {
+    const of = (s: RefSample): RefDetail | null => {
+      const v = s.pair.get(market);
+      return v ? compositeRef(v[0], v[1], config.refDivergenceBps) : null;
+    };
+    // a recorded second in which NO source had a mid (the feeds were still
+    // warming up after a boot) is not "no reference": use the live value.
+    return of(sampleAt(atTs)) ?? (atTs === undefined ? null : of(sampleNow()));
+  };
+  /** sizing only (USDT ≈ USD ≈ $1): the composite when both agree, else whichever is live. */
+  const assetUsdAt = (base: string, atTs?: number): number => {
+    const of = (s: RefSample): number => {
+      const v = s.usd.get(base);
+      return v ? compositeRef(v[0], v[1], config.refDivergenceBps)?.mid ?? 0 : 0;
+    };
+    const at = of(sampleAt(atTs));
+    return at > 0 || atTs === undefined ? at : of(sampleNow());
+  };
+
   return {
-    async start() { await binance.start(); },
-    stop() { binance.stop(); },
-    metas: () => [BINANCE_VENUE],
-    assetUsd: (base) => baseUsdtMid(base), // USDT ≈ $1 — sizing/header only
-    midForPair(market) {
-      const pair = pairOf(market);
-      if (!pair) return 0;
-      const mid = baseUsdtMid(pair.base);
-      const factor = pairFactor(pair);
-      return mid > 0 && factor > 0 ? mid * factor : 0;
+    async start() {
+      // Coinbase must not hold boot hostage: the composite degrades to Binance alone.
+      await Promise.all([binance.start(), coinbase.start().catch(() => undefined)]);
+      sampler = setInterval(() => record.push(Date.now(), sampleNow()), 1000);
     },
+    stop() { if (sampler) clearInterval(sampler); binance.stop(); coinbase.stop(); },
+    metas: () => [BINANCE_VENUE],
+    assetUsd: (base) => assetUsdAt(base),
+    assetUsdAt,
+    midForPair: (market) => refForPair(market)?.mid ?? 0,
+    refForPair,
     quote(sizesUsd) {
       const rows: QuoteRow[] = [];
       const ts = Date.now();

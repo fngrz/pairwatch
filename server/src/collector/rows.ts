@@ -32,6 +32,9 @@ export interface VenueOutcome {
   darkReason?: string;
   /** frozen pair-terms reference mid per market (≤0 / absent = unavailable). */
   mids: ReadonlyMap<string, number>;
+  /** API-quoted venues only: the reference at a quote's OWN timestamp (it has
+   *  no block to share one with). ≤0 = not on record, keep the chain's mid. */
+  midAt?: (market: string, ts: number) => number;
   /** the pinned block; null for API-quoted venues and Solana. */
   blockNumber: number | null;
   /** the chain's gas price at the tick — turns a quoter gas estimate into USD. */
@@ -69,9 +72,11 @@ export function toSnapshotRows(o: VenueOutcome): SnapshotQuote[] {
 
   const out: SnapshotQuote[] = [];
   for (const market of o.markets) {
-    const mid = o.mids.get(market) ?? 0;
+    const chainMid = o.mids.get(market) ?? 0;
     for (const sizeUsd of o.sizes) {
       const row = rowBy.get(`${market}|${sizeUsd}`);
+      const own = row && o.midAt ? o.midAt(market, row.ts) : 0;
+      const mid = own > 0 ? own : chainMid;
       for (const side of SIDES) {
         const base: SnapshotQuote = {
           chain: o.chain, venueId: o.venue.id, venueKind: o.venue.kind, market, sizeUsd, side,
@@ -91,6 +96,8 @@ export function toSnapshotRows(o: VenueOutcome): SnapshotQuote[] {
           base.costBps = costBps(side, px, mid);
           base.filledFull = row.filledFull;
           base.feeBps = row.feeBps;
+          const route = side === 'buy' ? row.routeAsk : row.routeBid;
+          if (route?.length) base.route = route;
           const sim = o.sims?.get(`${market}|${sizeUsd}|${side}`);
           const simGas = sim && 'gas' in sim ? sim.gas : undefined;
           if (simGas !== undefined) base.method = 'swap_sim';

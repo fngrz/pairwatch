@@ -56,10 +56,11 @@ function quoteRow(r: any): SnapshotQuote {
     px: num(r.px), refMid: num(r.ref_mid), costBps: num(r.cost_bps), filledFull: r.filled_full, feeBps: num(r.fee_bps),
     gasUsed: num(r.gas_used), gasUsd: num(r.gas_usd), gasBps: num(r.gas_bps), blockNumber: num(r.block_number),
     method: r.method, status: r.status, reason: r.reason,
+    ...(r.route ? { route: r.route } : {}),
   };
 }
 
-const QUOTE_COLS = 'tick_ts, chain, venue_id, venue_kind, market, size_usd, side, px, ref_mid, cost_bps, filled_full, fee_bps, gas_used, gas_usd, gas_bps, block_number, method, status, reason';
+const QUOTE_COLS = 'tick_ts, chain, venue_id, venue_kind, market, size_usd, side, px, ref_mid, cost_bps, filled_full, fee_bps, gas_used, gas_usd, gas_bps, block_number, method, status, reason, route';
 
 export class PgStore implements SnapshotStore {
   private pool: pg.Pool;
@@ -97,8 +98,8 @@ export class PgStore implements SnapshotStore {
       await client.query('delete from tick_chains where tick_ts = $1', [iso(t.tickTs)]);
       for (const c of t.chains) {
         await client.query(
-          'insert into tick_chains (tick_ts, chain, block_number, block_ts, status, reason, rpc_calls) values ($1,$2,$3,$4,$5,$6,$7)',
-          [iso(t.tickTs), c.chain, c.blockNumber, iso(c.blockTs), c.status, c.reason, c.rpcCalls],
+          'insert into tick_chains (tick_ts, chain, block_number, block_ts, status, reason, rpc_calls, ref_ts, refs) values ($1,$2,$3,$4,$5,$6,$7,$8,$9)',
+          [iso(t.tickTs), c.chain, c.blockNumber, iso(c.blockTs), c.status, c.reason, c.rpcCalls, iso(c.refTs ?? null), c.refs ? JSON.stringify(c.refs) : null],
         );
       }
       if (t.rows.length) {
@@ -108,11 +109,12 @@ export class PgStore implements SnapshotStore {
            select $1::timestamptz, * from unnest(
              $2::text[], $3::text[], $4::text[], $5::text[], $6::numeric[], $7::text[], $8::numeric[], $9::numeric[],
              $10::numeric[], $11::boolean[], $12::numeric[], $13::bigint[], $14::numeric[], $15::numeric[], $16::bigint[],
-             $17::text[], $18::text[], $19::text[])`,
+             $17::text[], $18::text[], $19::text[], $20::jsonb[])`,
           [
             iso(t.tickTs), col('chain'), col('venueId'), col('venueKind'), col('market'), col('sizeUsd'), col('side'),
             col('px'), col('refMid'), col('costBps'), col('filledFull'), col('feeBps'), col('gasUsed'), col('gasUsd'),
             col('gasBps'), col('blockNumber'), col('method'), col('status'), col('reason'),
+            t.rows.map((r) => (r.route?.length ? JSON.stringify(r.route) : null)),
           ],
         );
       }
@@ -153,6 +155,7 @@ export class PgStore implements SnapshotStore {
     return r.rows.map((c: any) => ({
       chain: c.chain as ChainId, blockNumber: num(c.block_number), blockTs: ms(c.block_ts),
       status: c.status, reason: c.reason, rpcCalls: num(c.rpc_calls),
+      refTs: ms(c.ref_ts), refs: c.refs ?? null,
     }));
   }
 

@@ -1,7 +1,8 @@
 import type { Express, Request, Response } from 'express';
 import {
-  CHAINS, MARKETS, PRODUCTS, SIZES_USD, TICK_INTERVAL_MS, marketsForKey, pairsOnChain, venueCells, windowMatrix,
+  CHAINS, MARKETS, PRODUCTS, SIZES_USD, TICK_INTERVAL_MS, marketsForKey, pairsOnChain, venueCells, venueWindowMatrix, windowMatrix,
   type ChainId, type HistoryPoint, type HistoryResponse, type KindFilter, type MatrixResponse, type MetaResponse, type SnapshotResponse, type VenueCell,
+  type VenueMatrixResponse, type WindowStat,
 } from '@shared';
 import type { DataSource } from './datasource/index.js';
 import type { SnapshotStore, HistoryRow } from './store/index.js';
@@ -16,8 +17,11 @@ import { venueMeta } from './venues/registry.js';
  *   GET /api/snapshot?tick=&market=       one complete tick by its clock time
  *   GET /api/ticks?from=&to=              the complete ticks in a range
  *   GET /api/history?market=&size=&from=&to=
- *   GET /api/matrix?market=&window=24h|7d[&kind=][&venues=id,id][&chains=id,id]   median over a window,
- *       restricted to the listed venues / chains (absent = all)
+ *   GET /api/matrix?market=&(from=&to= | window=24h|7d)[&kind=][&venues=id,id][&chains=id,id]
+ *       per-chain median over a date range or a rolling window, restricted to
+ *       the listed venues / chains (absent = all)
+ *   GET /api/venue-matrix?market=&(from=&to= | window=)[&stat=median|best|worst]
+ *       the same span per venue
  *   GET /api/meta
  *
  * `market` is a product id ('ETH' = every ETH pair), an exact pair
@@ -41,6 +45,20 @@ function timeParam(v: unknown): number | undefined {
   if (s === undefined) return undefined;
   const n = /^\d+$/.test(s) ? Number(s) : Date.parse(s);
   return Number.isFinite(n) ? n : undefined;
+}
+
+/** the span a matrix is taken over: an explicit `from`/`to` (a date range), or
+ *  a ROLLING `window` ending at the last complete snapshot (24h = 96 ticks).
+ *  An explicit span never reaches past the last complete snapshot. */
+function spanOf(query: Request['query'], lastTs: number): { from: number; to: number } | { error: string } {
+  const from = timeParam(query.from), to = timeParam(query.to);
+  if (from !== undefined && to !== undefined) {
+    if (to < from) return { error: '`to` is before `from`' };
+    return { from: Math.max(from, lastTs - HISTORY_MAX_MS), to: Math.min(to, lastTs) };
+  }
+  const span = WINDOWS[str(query.window) ?? ''];
+  if (!span) return { error: "give `from` and `to`, or window='24h' | '7d'" };
+  return { from: lastTs - span + TICK_INTERVAL_MS, to: lastTs };
 }
 
 /** group history rows into one point per tick: chain cost + venue cell cost. */
@@ -120,14 +138,13 @@ export function registerSnapshotApi(app: Express, source: DataSource, store: Sna
     const market = str(req.query.market);
     const markets = marketsForKey(market);
     if (!market || !markets.length) return res.status(400).json({ error: 'market query param required (product id or pair)' });
-    const span = WINDOWS[str(req.query.window) ?? ''];
-    if (!span) return res.status(400).json({ error: "window query param required: '24h' or '7d'" });
     const kindParam = str(req.query.kind);
     const kind: KindFilter = kindParam === 'amm' || kindParam === 'propamm' || kindParam === 'clob' || kindParam === 'vault' ? kindParam : 'all';
     const last = await store.latestCompleteTick();
     if (!last) return res.json({ market, from: 0, to: 0, ticks: 0, matrix: {} } satisfies MatrixResponse);
-    // a ROLLING window ending at the last complete snapshot (24h = 96 ticks)
-    const to = last.tickTs, from = to - span + TICK_INTERVAL_MS;
+    const span = spanOf(req.query, last.tickTs);
+    if ('error' in span) return res.status(400).json(span);
+    const { from, to } = span;
     const [ticks, rows] = await Promise.all([store.ticks(from, to), store.history(markets, null, from, to)]);
     const byTick = new Map<number, HistoryRow[]>(ticks.map((t) => [t.tickTs, []]));
     for (const r of rows) byTick.get(r.tickTs)?.push(r);
@@ -139,6 +156,26 @@ export function registerSnapshotApi(app: Express, source: DataSource, store: Sna
     const chainIds = [...new Set(venueMeta().filter((v) => v.role === 'venue').map((v) => v.chain).filter((c): c is ChainId => !!c))]
       .filter((c) => !onlyChains || onlyChains.includes(c));
     const body: MatrixResponse = { market, from, to, ticks: ticks.length, matrix: windowMatrix(perTick, chainIds, [...SIZES_USD], kind) };
+    res.json(body);
+  }));
+
+  app.get('/api/venue-matrix', guard(async (req, res) => {
+    const market = str(req.query.market);
+    const markets = marketsForKey(market);
+    if (!market || !markets.length) return res.status(400).json({ error: 'market query param required (product id or pair)' });
+    const statParam = str(req.query.stat);
+    const stat: WindowStat = statParam === 'best' || statParam === 'worst' ? statParam : 'median';
+    const last = await store.latestCompleteTick();
+    if (!last) return res.json({ market, from: 0, to: 0, ticks: 0, venues: {} } satisfies VenueMatrixResponse);
+    // the same span as /api/matrix, per venue instead of per chain
+    const span = spanOf(req.query, last.tickTs);
+    if ('error' in span) return res.status(400).json(span);
+    const { from, to } = span;
+    const [ticks, rows] = await Promise.all([store.ticks(from, to), store.history(markets, null, from, to)]);
+    const byTick = new Map<number, HistoryRow[]>(ticks.map((t) => [t.tickTs, []]));
+    for (const r of rows) byTick.get(r.tickTs)?.push(r);
+    const perTick: VenueCell[][] = [...byTick.values()].map((tickRows) => venueCells(tickRows));
+    const body: VenueMatrixResponse = { market, from, to, ticks: ticks.length, venues: venueWindowMatrix(perTick, [...SIZES_USD], stat) };
     res.json(body);
   }));
 

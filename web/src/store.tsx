@@ -3,7 +3,7 @@ import {
   PRODUCTS, venueCells,
   type ChainId, type MetaResponse, type Product, type SnapshotResponse, type VenueCell, type VenueMeta,
 } from '@shared';
-import { fetchLatest, fetchMeta } from './lib/api';
+import { fetchLatest, fetchMeta, fetchSnapshot } from './lib/api';
 import type { Theme } from './theme';
 
 /**
@@ -14,8 +14,8 @@ import type { Theme } from './theme';
  * derived with the shared cost functions, so client numbers cannot drift from
  * the server's.
  *
- * One filter bar drives the whole page: pair, view (which moment represents a
- * chain), size, chains and venues.
+ * One filter bar drives the whole page: pair, time (latest, or a date range),
+ * size, chains and venues.
  */
 
 const initialTheme = (): Theme => {
@@ -26,17 +26,17 @@ const REFRESH_MS = 60_000;
 /** the Arbitrum chains — always the first rows. */
 export const ARB_CHAINS: ChainId[] = ['arbitrum', 'robinhood'];
 
-/** which moment represents a chain: the last snapshot, or the median of a
- *  rolling window of snapshots. */
-export type ViewMode = 'last' | '24h' | '7d';
-export const VIEW_LABEL: Record<ViewMode, string> = { last: 'Last snapshot', '24h': '24h median', '7d': '7d median' };
+/** a date range, as UTC days ('YYYY-MM-DD'), both ends included. */
+export interface DateRange { from: string; to: string }
 
 interface UiState {
   theme: Theme;
   /** product id (base asset) — the Pair dropdown. */
   product: string;
   size: number;
-  view: ViewMode;
+  /** null = LATEST (the last snapshot). A range turns the Chain Overview into
+   *  the median over it and gives the venue table that span to move through. */
+  range: DateRange | null;
   /** venues switched OFF everywhere on the page, by venue id (missing = on). */
   venueOff: Record<string, boolean>;
   /** chains switched OFF everywhere on the page (missing = on). */
@@ -47,6 +47,12 @@ interface Dashboard extends UiState {
   meta: MetaResponse | null;
   /** the last complete tick, every market. null until the first load. */
   latest: SnapshotResponse | null;
+  /** the snapshot the VENUE-LEVEL views show: the one the venue table's slider
+   *  is on (`pin`), else `latest`. */
+  snap: SnapshotResponse | null;
+  /** the slider's snapshot clock time; null = on the latest. */
+  pinTs: number | null;
+  pin: (tickTs: number | null) => void;
   /** set when the API cannot be reached / the store is down. */
   error: string | null;
   now: number;
@@ -57,7 +63,9 @@ interface Dashboard extends UiState {
   chainName: (id: string) => string;
   venuesById: Record<string, VenueMeta>;
   sizes: number[];
-  /** venue cells of the latest tick, ALL markets. Cost always includes gas. */
+  /** venue cells of `snap`, ALL markets. Cost always includes gas. */
+  /** …and of `latest` (what the Chain Overview shows in Latest mode). */
+  latestCells: VenueCell[];
   cells: VenueCell[];
   set: <K extends keyof UiState>(k: K, v: UiState[K]) => void;
   toggleVenue: (id: string) => void;
@@ -75,11 +83,24 @@ export const useDashboard = (): Dashboard => {
 };
 
 export function DashboardProvider({ children }: { children: ReactNode }) {
-  const [ui, setUi] = useState<UiState>({ theme: initialTheme(), product: 'ETH', size: 10000, view: 'last', venueOff: {}, chainOff: {} });
+  const [ui, setUi] = useState<UiState>({ theme: initialTheme(), product: 'ETH', size: 10000, range: null, venueOff: {}, chainOff: {} });
   const [meta, setMeta] = useState<MetaResponse | null>(null);
   const [latest, setLatest] = useState<SnapshotResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [now, setNow] = useState(Date.now());
+  const [pinTs, setPinTs] = useState<number | null>(null);
+  const [pinned, setPinned] = useState<SnapshotResponse | null>(null);
+
+  // a pinned moment: fetch that stored snapshot. Pinning the latest tick is
+  // the same as not pinning.
+  useEffect(() => {
+    if (pinTs == null) { setPinned(null); return; }
+    let live = true;
+    fetchSnapshot(pinTs)
+      .then((s) => { if (live) setPinned(s.tick ? s : null); })
+      .catch(() => { if (live) setPinned(null); });
+    return () => { live = false; };
+  }, [pinTs]);
 
   useEffect(() => {
     let live = true;
@@ -114,13 +135,17 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
     return { venuesById, chainIds, chainName: (id: string) => names.get(id) ?? id };
   }, [meta]);
 
-  const cells = useMemo(() => venueCells(latest?.rows ?? []), [latest]);
+  // while a pinned snapshot loads, keep showing what was there (no blank flash)
+  const snap = pinTs == null ? latest : pinned?.tick?.tickTs === pinTs ? pinned : (pinned ?? latest);
+  const cells = useMemo(() => venueCells(snap?.rows ?? []), [snap]);
+  const latestCells = useMemo(() => venueCells(latest?.rows ?? []), [latest]);
 
   const products = meta?.products ?? PRODUCTS;
   const api = useMemo<Dashboard>(() => ({
-    ...ui, meta, latest, error, now,
+    ...ui, meta, latest, error, now, snap, pinTs,
+    pin: (ts) => setPinTs(ts != null && ts === latest?.tick?.tickTs ? null : ts),
     products, productObj: products.find((p) => p.id === ui.product) ?? products[0],
-    ...derived, sizes: meta?.sizesUsd ?? [], cells,
+    ...derived, sizes: meta?.sizesUsd ?? [], cells, latestCells,
     set: (k, v) => setUi((s) => ({ ...s, [k]: v })),
     toggleVenue: (id) => setUi((s) => ({ ...s, venueOff: { ...s.venueOff, [id]: !s.venueOff[id] } })),
     setVenues: (ids, on) => setUi((s) => ({ ...s, venueOff: { ...s.venueOff, ...Object.fromEntries(ids.map((id) => [id, !on])) } })),
@@ -134,7 +159,7 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
       document.documentElement.dataset.theme = theme;
       setUi((s) => ({ ...s, theme }));
     },
-  }), [ui, meta, latest, error, now, products, derived, cells]);
+  }), [ui, meta, latest, error, now, products, derived, cells, latestCells, snap, pinTs]);
 
   return <Ctx.Provider value={api}>{children}</Ctx.Provider>;
 }

@@ -1,5 +1,6 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { C } from '../theme';
+import { ChainLogo } from './ui';
 
 /**
  * One-axis SVG line chart shared by the Cell view (cost through time) and
@@ -16,6 +17,10 @@ export interface ChartSeries {
   id: string;
   label: string;
   color: string;
+  /** the series' chain: its logo is drawn before the name in the legend and
+   *  the hover readout, where `name` (the venue alone) replaces `label`. */
+  chain?: { id: string; name: string };
+  name?: string;
   /** SVG stroke-dasharray — line TYPE carries the venue class. */
   dash?: string;
   points: { x: number; y: number | null }[];
@@ -27,6 +32,12 @@ interface Props {
   xFmt: (x: number) => string;
   /** tooltip header for an x. */
   xTitle?: (x: number) => string;
+  /** a moment to mark with a vertical rule (the pinned snapshot). */
+  markX?: number | null;
+  /** makes the plot a control: click or drag picks the nearest x. */
+  onPick?: (x: number) => void;
+  /** optional second, quieter line under the tooltip header (e.g. the snapshot's time). */
+  xSub?: (x: number) => string;
   /** explicit x tick positions (log axis: the sizes). */
   xTicks?: number[];
   height?: number;
@@ -38,6 +49,36 @@ interface Props {
 
 const M = { l: 40, r: 14, t: 18, b: 28 };
 const fmtY = (v: number): string => (Math.abs(v) >= 100 ? v.toFixed(0) : Math.abs(v) >= 10 ? v.toFixed(1) : v.toFixed(2)).replace('-', '−');
+
+/** share of the way from the pack's best value to its worst that leaves the
+ *  amber end short of full red — red is kept for outliers. */
+const PACK_RED = 0.55;
+
+/**
+ * How a hover readout colours its values. One far-off venue must not set the
+ * scale for the rest (2 → 50 bps is the trend; a 346 is a different story), so
+ * the values are split by Tukey's fence — upper quartile + 1.5 × the
+ * interquartile range: the PACK inside it spreads green → amber by distance
+ * from the best, anything beyond is an OUTLIER (solid red, marked). Under five
+ * values there is too little to call anything an outlier: the whole list
+ * spreads green → red on a log scale instead.
+ */
+export function washScale(values: readonly number[]): (y: number) => { red: number; outlier: boolean } {
+  const ys = [...values].sort((a, b) => a - b);
+  const lo = ys[0] ?? 0, hi = ys[ys.length - 1] ?? 0;
+  if (ys.length < 5) {
+    return (y) => ({ red: hi > lo ? Math.log1p(y - lo) / Math.log1p(hi - lo) : 0, outlier: false });
+  }
+  const q = (p: number): number => {
+    const k = (ys.length - 1) * p, f = Math.floor(k);
+    return ys[f] + (ys[Math.min(f + 1, ys.length - 1)] - ys[f]) * (k - f);
+  };
+  const fence = q(0.75) + 1.5 * (q(0.75) - q(0.25));
+  const packHi = ys.filter((y) => y <= fence).pop() ?? hi;
+  return (y) => (y > fence
+    ? { red: 1, outlier: true }
+    : { red: packHi > lo ? ((y - lo) / (packHi - lo)) * PACK_RED : 0, outlier: false });
+}
 
 function niceTicks(lo: number, hi: number, n = 5): number[] {
   const span = hi - lo || 1;
@@ -51,11 +92,12 @@ function niceTicks(lo: number, hi: number, n = 5): number[] {
   return out;
 }
 
-export function LineChart({ series, xScale, xFmt, xTitle, xTicks, height = 300, focus = false, empty = 'no data' }: Props) {
+export function LineChart({ series, xScale, xFmt, xTitle, xSub, markX, onPick, xTicks, height = 300, focus = false, empty = 'no data' }: Props) {
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const [w, setW] = useState(800);
   const [hoverX, setHoverX] = useState<number | null>(null);
   const [hot, setHot] = useState<string | null>(null);
+  const dragging = useRef(false);
   // two charts share the page — a fixed clip id would resolve to the first one
   const clipId = useId();
   const hasData = series.some((s) => s.points.some((p) => p.y != null));
@@ -126,21 +168,28 @@ export function LineChart({ series, xScale, xFmt, xTitle, xTicks, height = 300, 
   });
   const showDots = xs.length <= 16;
 
-  const onMove = (e: React.MouseEvent) => {
+  const nearest = (e: React.MouseEvent): number => {
     const rect = wrapRef.current!.getBoundingClientRect();
     const px = e.clientX - rect.left;
     let best = xs[0], bd = Infinity;
     for (const x of xs) { const dd = Math.abs(tx(x) - px); if (dd < bd) { bd = dd; best = x; } }
-    setHoverX(best);
+    return best;
+  };
+  const onMove = (e: React.MouseEvent) => {
+    const x = nearest(e);
+    setHoverX(x);
+    if (dragging.current && onPick) onPick(x); // drag = scrub
   };
   const hoverRows = hoverX == null ? [] : series
     .map((s) => ({ s, y: s.points.find((p) => p.x === hoverX)?.y ?? null }))
     .sort((a, b) => (a.y ?? Infinity) - (b.y ?? Infinity));
+  const tipScale = washScale(hoverRows.map((r) => r.y).filter((y): y is number => y != null));
   const tipLeft = hoverX == null ? 0 : tx(hoverX);
 
   return (
     <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'flex-start' }}>
-      <div ref={wrapRef} style={{ position: 'relative', height, overflow: 'hidden', flex: '1 1 420px', minWidth: 0 }} onMouseMove={onMove} onMouseLeave={() => setHoverX(null)}>
+      <div ref={wrapRef} style={{ position: 'relative', height, overflowX: 'clip', overflowY: 'visible', flex: '1 1 420px', minWidth: 0, cursor: onPick ? 'pointer' : 'default', userSelect: 'none' }} onMouseMove={onMove} onMouseLeave={() => { setHoverX(null); dragging.current = false; }}
+        onMouseDown={onPick ? (e) => { dragging.current = true; onPick(nearest(e)); } : undefined} onMouseUp={() => { dragging.current = false; }}>
         <svg width={w} height={height} role="img" aria-label="line chart" style={{ display: 'block' }}>
           <defs><clipPath id={clipId}><rect x={M.l} y={M.t - 2} width={pw} height={ph + 4} /></clipPath></defs>
           {yTicks.map((v) => (
@@ -155,6 +204,12 @@ export function LineChart({ series, xScale, xFmt, xTitle, xTicks, height = 300, 
           <text x={M.l - 6} y={M.t - 4} textAnchor="end" fontSize={10} fill="var(--dim2)">bps</text>
           {model.clipped && <text x={M.l + 4} y={M.t + 9} fontSize={10} fill="var(--dim2)">↑ values above {fmtY(hi)} bps run off the top — hover for the number</text>}
           {hoverX != null && <line x1={tipLeft} x2={tipLeft} y1={M.t} y2={M.t + ph} stroke="var(--border)" />}
+          {markX != null && markX >= x0 && markX <= x1 && (
+            <g>
+              <line x1={tx(markX)} x2={tx(markX)} y1={M.t - 6} y2={M.t + ph} stroke="var(--accent)" strokeWidth={2} />
+              <path d={`M${tx(markX) - 5},${M.t - 10} L${tx(markX) + 5},${M.t - 10} L${tx(markX)},${M.t - 3} Z`} fill="var(--accent)" />
+            </g>
+          )}
           <g clipPath={`url(#${clipId})`}>
             {paths.map(({ s, d, pts }) => (
               <g key={s.id} opacity={hot && hot !== s.id ? 0.18 : 1}>
@@ -170,17 +225,35 @@ export function LineChart({ series, xScale, xFmt, xTitle, xTicks, height = 300, 
           <div style={{
             position: 'absolute', top: M.t, pointerEvents: 'none', zIndex: 5,
             ...(tipLeft > w / 2 ? { right: w - tipLeft + 10 } : { left: tipLeft + 10 }),
-            background: C.panel, border: `1px solid ${C.line}`, borderRadius: 4, padding: '8px 10px', fontSize: 11.5,
-            boxShadow: '0 6px 24px rgba(0,0,0,0.18)', whiteSpace: 'nowrap',
+            background: C.panel, border: `1px solid ${C.line}`, borderRadius: 6, padding: '12px 0 8px', fontSize: 13, minWidth: 300,
+            boxShadow: '0 8px 30px rgba(0,0,0,0.2)', whiteSpace: 'nowrap',
           }}>
-            <div style={{ color: C.text, fontWeight: 600, marginBottom: 4 }}>{(xTitle ?? xFmt)(hoverX)}</div>
-            {hoverRows.map(({ s, y }) => (
-              <div key={s.id} style={{ display: 'flex', alignItems: 'center', gap: 6, color: C.text3, lineHeight: 1.6 }}>
-                <span style={{ width: 8, height: 8, borderRadius: 2, background: s.color }} />
-                <span style={{ flex: 1, paddingRight: 12 }}>{s.label}</span>
-                <span style={{ color: y == null ? C.faint : C.text }}>{y == null ? 'no fill' : `${fmtY(y)} bps`}</span>
-              </div>
-            ))}
+            <div style={{ padding: '0 14px', marginBottom: 8 }}>
+              <div style={{ color: C.text, fontWeight: 700, fontSize: 14 }}>{(xTitle ?? xFmt)(hoverX)}</div>
+              {xSub && <div style={{ color: C.text3, fontSize: 11, marginTop: 2 }}>{xSub(hoverX)}</div>}
+            </div>
+            {hoverRows.map(({ s, y }) => {
+              // green → amber across the pack by distance from the best value; an
+              // outlier (past the fence) is solid red and carries a marker.
+              const tone = y == null ? null : tipScale(y);
+              const wash = !tone ? undefined
+                : `linear-gradient(to right, transparent, color-mix(in srgb, color-mix(in oklch, var(--red) ${Math.round(tone.red * 100)}%, var(--green)) ${tone.outlier ? 46 : 34}%, transparent))`;
+              return (
+                <div key={s.id} style={{ display: 'flex', alignItems: 'stretch', color: C.text2, height: 30 }}>
+                  <span style={{ display: 'flex', alignItems: 'center', gap: 8, flex: 1, padding: '0 18px 0 14px' }}>
+                    {s.chain
+                      ? <span title={s.chain.name} style={{ display: 'flex' }}><ChainLogo chain={s.chain.id} name={s.chain.name} color={s.color} size={18} /></span>
+                      : <span style={{ width: 10, height: 10, borderRadius: 2, background: s.color, flex: 'none' }} />}
+                    {s.chain ? s.name ?? s.label : s.label}
+                    {s.chain && <span style={{ position: 'absolute', width: 1, height: 1, overflow: 'hidden', clip: 'rect(0 0 0 0)' }}> on {s.chain.name}</span>}
+                  </span>
+                  <span style={{
+                    display: 'flex', alignItems: 'center', justifyContent: 'flex-end', minWidth: 104, padding: '0 14px 0 22px',
+                    background: wash, color: y == null ? C.faint : C.textStrong, fontWeight: y == null ? 400 : 600,
+                  }}>{y == null ? 'no fill' : <>{tone?.outlier && <span title="far outside the other venues' range" style={{ marginRight: 6, color: C.red }}>▲</span>}{fmtY(y)} bps</>}</span>
+                </div>
+              );
+            })}
           </div>
         )}
       </div>
@@ -188,7 +261,7 @@ export function LineChart({ series, xScale, xFmt, xTitle, xTicks, height = 300, 
         {series.map((s) => (
           <span key={s.id} onMouseEnter={() => setHot(s.id)} onMouseLeave={() => setHot(null)}
             style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'default', whiteSpace: 'nowrap', color: hot === s.id ? C.text : C.text3 }}>
-            <svg width={16} height={4} aria-hidden style={{ flex: 'none' }}><line x1={0} x2={16} y1={2} y2={2} stroke={s.color} strokeWidth={2} strokeDasharray={s.dash} /></svg>{s.label}
+            <svg width={16} height={4} aria-hidden style={{ flex: 'none' }}><line x1={0} x2={16} y1={2} y2={2} stroke={s.color} strokeWidth={2} strokeDasharray={s.dash} /></svg>{s.chain && <span title={s.chain.name} style={{ display: 'flex' }}><ChainLogo chain={s.chain.id} name={s.chain.name} color={s.color} size={16} /></span>}{s.chain ? s.name ?? s.label : s.label}
           </span>
         ))}
       </div>
