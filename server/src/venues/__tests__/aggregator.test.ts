@@ -2,7 +2,7 @@
 // KyberSwap source's reading of a real response shape.
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { legPx, toRaw } from '../aggregator/engine.js';
-import { mergeShares } from '../aggregator/source.js';
+import { mergeShares, sharesFromPlan } from '../aggregator/source.js';
 import { kyberswap } from '../aggregator/kyberswap.js';
 
 describe('toRaw', () => {
@@ -36,6 +36,22 @@ describe('mergeShares', () => {
       .toEqual([{ venue: 'a', share: 0.5 }, { venue: 'b', share: 0.5 }]);
     expect(mergeShares([{ venue: 'a', share: 3 }, { venue: 'b', share: 1 }])).toEqual([{ venue: 'a', share: 0.75 }, { venue: 'b', share: 0.25 }]);
     expect(mergeShares([])).toEqual([]);
+  });
+});
+
+describe('sharesFromPlan (Jupiter / DFlow route plans)', () => {
+  const USDC = 'USDC', USD1 = 'USD1', SOL = 'SOL';
+  it('gives each path its share of the input, following a multi-hop path to its end', () => {
+    // the DFlow answer seen live on 2026-11-30: 62% direct, 38% via a stable hop
+    const shares = sharesFromPlan([
+      { venue: 'BisonFi', inputMint: USDC, outputMint: SOL, inAmount: '62350000000', outAmount: '883036000655' },
+      { venue: 'Raydium CLMM', inputMint: USDC, outputMint: USD1, inAmount: '37650000000', outAmount: '37690404940' },
+      { venue: 'Scorch', inputMint: USD1, outputMint: SOL, inAmount: '37690404940', outAmount: '533150440000' },
+    ], USDC, 100_000_000_000n);
+    expect(shares).toEqual([{ venue: 'BisonFi', share: 0.6235 }, { venue: 'Raydium CLMM → Scorch', share: 0.3765 }]);
+  });
+  it('is empty for an empty plan', () => {
+    expect(sharesFromPlan([], USDC, 1n)).toEqual([]);
   });
 });
 

@@ -14,12 +14,13 @@ export type Hex = `0x${string}`;
 
 export interface RouteRequest {
   chain: ChainId;
-  tokenIn: Hex;
-  tokenOut: Hex;
+  /** token addresses in the chain's own form: 0x-hex on EVM, a base58 mint on Solana. */
+  tokenIn: string;
+  tokenOut: string;
   /** raw units of tokenIn. */
   amountIn: bigint;
   /** the address the route is quoted (and, for build, executed) for. */
-  taker: Hex;
+  taker: string;
 }
 
 /** What an aggregator answered for one leg. */
@@ -55,7 +56,8 @@ export interface AggregatorSource {
   readonly color: { light: string; dark: string };
   /** chains this aggregator covers → the chain's name in ITS API. */
   readonly chains: Partial<Record<ChainId, string>>;
-  /** minimum gap between two calls to this aggregator, across every chain. */
+  /** minimum gap between two calls to this aggregator, across every chain
+   *  (read on every call: a source may slow down when it falls back to a free tier). */
   readonly minSpacingMs: number;
   /** true when the swap transaction RETURNS the amount received as its first
    *  word (KyberSwap's router does). The simulation reads the fill from the
@@ -85,6 +87,38 @@ export function mergeShares(parts: readonly RouteShare[]): RouteShare[] {
   return [...by.entries()]
     .map(([venue, share]) => ({ venue, share: Math.round((share / total) * 1e4) / 1e4 }))
     .sort((a, b) => b.share - a.share);
+}
+
+/** One step of a Jupiter-shaped route plan (Jupiter and DFlow both return
+ *  this: a flat list of swaps, each naming its venue and its mints/amounts). */
+export interface PlanStep { venue: string; inputMint: string; outputMint: string; inAmount: string; outAmount: string }
+
+/**
+ * Per-path shares from a flat route plan. A PATH starts at a step that spends
+ * the trade's input token; its share is that step's inAmount over the total.
+ * A step that spends exactly what a path's last step produced continues that
+ * path (USDC → USD1 → SOL), and the path is named by every venue it crosses.
+ */
+export function sharesFromPlan(steps: readonly PlanStep[], inputMint: string, amountIn: bigint): RouteShare[] {
+  const total = Number(amountIn);
+  if (!(total > 0)) return [];
+  const used = new Set<number>();
+  const parts: RouteShare[] = [];
+  steps.forEach((head, i) => {
+    if (head.inputMint !== inputMint) return;
+    used.add(i);
+    const names = [head.venue];
+    let tail = head;
+    for (;;) {
+      const next = steps.findIndex((s, j) => !used.has(j) && s.inputMint === tail.outputMint && s.inAmount === tail.outAmount);
+      if (next < 0) break;
+      used.add(next);
+      tail = steps[next];
+      if (names[names.length - 1] !== tail.venue) names.push(tail.venue);
+    }
+    parts.push({ venue: names.join(' → '), share: Number(head.inAmount) / total });
+  });
+  return mergeShares(parts);
 }
 
 /** shared fetch wrapper: a timeout, and the failure spelled out. */

@@ -5,13 +5,15 @@ import { createUniswapV4Adapter } from './uniswap-v4.js';
 import { createAerodromeAdapter } from './aerodrome.js';
 import { createPancakeV3Adapter } from './pancake-v3.js';
 import { createRialtoAdapter } from './rialto.js';
-import { createOrcaJupAdapter } from './orca-jup.js';
-import { createRaydiumJupAdapter } from './raydium-jup.js';
-import { createMeteoraAdapter } from './meteora.js';
-import { createHumidiFiAdapter } from './humidifi.js';
-import { createSolFiAdapter } from './solfi.js';
-import { createBisonFiAdapter } from './bisonfi.js';
-import { createTesseraAdapter } from './tessera.js';
+// disabled (kept for re-enablement): Solana venues quoted through Jupiter ONE
+// exchange at a time — replaced by the unrestricted Jupiter / DFlow routes
+// import { createOrcaJupAdapter } from './orca-jup.js';
+// import { createRaydiumJupAdapter } from './raydium-jup.js';
+// import { createMeteoraAdapter } from './meteora.js';
+// import { createHumidiFiAdapter } from './humidifi.js';
+// import { createSolFiAdapter } from './solfi.js';
+// import { createBisonFiAdapter } from './bisonfi.js';
+// import { createTesseraAdapter } from './tessera.js';
 // disabled (kept for re-enablement): direct-SDK Solana adapters + Phoenix
 // import { createOrcaAdapter } from './orca.js';
 // import { createRaydiumAdapter } from './raydium.js';
@@ -20,6 +22,8 @@ import { createReferenceRegistry } from './reference.js';
 import { createAggregatorAdapter } from './aggregator/engine.js';
 import { kyberswap } from './aggregator/kyberswap.js';
 import { zeroex } from './aggregator/zeroex.js';
+import { jupiter } from './aggregator/jupiter.js';
+import { dflow } from './aggregator/dflow.js';
 
 /**
  * The venue registry — the ONE place venues are wired in.
@@ -29,7 +33,7 @@ import { zeroex } from './aggregator/zeroex.js';
  * poller, API and frontend are all venue-agnostic and read everything (name,
  * color, chain, output) from the adapter. See docs/adapters.md.
  *
- * Solana venues quote through Jupiter (venues/jupiter.ts) — the old direct-SDK
+ * Solana is quoted as aggregator routes (venues/aggregator/) — the old direct-SDK
  * Orca/Raydium adapters and Phoenix stay on disk, commented out here.
  */
 const ALL_ADAPTERS: VenueAdapter[] = [
@@ -52,14 +56,14 @@ const ALL_ADAPTERS: VenueAdapter[] = [
   createAggregatorAdapter(zeroex, 'arbitrum'),
   createAggregatorAdapter(zeroex, 'base'),
   createAggregatorAdapter(zeroex, 'bsc'),
-  // Solana (all via Jupiter)
-  createOrcaJupAdapter(),
-  createRaydiumJupAdapter(),
-  createMeteoraAdapter(),
-  createHumidiFiAdapter(),
-  createSolFiAdapter(),
-  createBisonFiAdapter(),
-  createTesseraAdapter(),
+  // Solana — measured as its aggregators' routes (user decision 2026-11-30:
+  // traders reach Solana's pools and propAMMs through a router, not one
+  // exchange at a time). The route's composition says which venues fill it.
+  createAggregatorAdapter(jupiter, 'solana'),
+  createAggregatorAdapter(dflow, 'solana'),
+  // the single-exchange Solana venues, each Jupiter restricted to one DEX:
+  // createOrcaJupAdapter(), createRaydiumJupAdapter(), createMeteoraAdapter(),
+  // createHumidiFiAdapter(), createSolFiAdapter(), createBisonFiAdapter(), createTesseraAdapter(),
   // BNB Chain — quoted in USDT (its USDC pools are thin: hundreds of bps at
   // $1k on 2026-11-25; the chain's depth is in USDT pairs).
   createPancakeV3Adapter('bsc'),

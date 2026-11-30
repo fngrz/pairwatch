@@ -1,4 +1,4 @@
-import { PAIRS, TOKENS, tokenKeyForDisplay, type ChainId, type QuoteRow, type RouteShare, type VenueMeta } from '@shared';
+import { CHAINS, PAIRS, TOKENS, tokenKeyForDisplay, type ChainId, type QuoteRow, type RouteShare, type VenueMeta } from '@shared';
 import { evmClient, type AdapterContext, type VenueAdapter } from '../adapter.js';
 import { createFidelityLedger, divergenceBps, type FidelityLedger, type FidelitySample } from '../verify.js';
 import { findErc20Slots, simulateRouterSwap, type Erc20Slots } from '../verify-evm.js';
@@ -28,8 +28,11 @@ import { isFailure, type AggregatorRoute, type AggregatorSource, type BuiltTx, t
  * quote and a real transaction landing.
  */
 
-/** the address routes are quoted and simulated for. */
+/** the address routes are quoted and simulated for (0x rejects the 0x…dEaD
+ *  placeholder, so a plausible user address). Solana quotes need none to
+ *  price a route; a well-formed public key is passed for the APIs that ask. */
 const TAKER = (process.env.AGGREGATOR_TAKER ?? '0x1111111111111111111111111111111111111111') as Hex;
+const TAKER_SOLANA = process.env.AGGREGATOR_TAKER_SOLANA ?? 'GThUX1Atko4tqhN2NaiTazWSeFWMuiUvfFnyJyUghFMJ';
 const RATE_LIMIT_PAUSE_MS = 20_000;
 /** a leg older than this stops producing a row. */
 const LEG_TTL_MS = 180_000;
@@ -55,7 +58,7 @@ function enqueue<T>(source: AggregatorSource, task: () => Promise<T>): Promise<T
   return run;
 }
 
-interface Leg { addr: Hex; dec: number; key: string }
+interface Leg { addr: string; dec: number; key: string }
 interface AggMarket { market: string; base: Leg; quote: Leg }
 interface CachedLeg { px: number; ts: number; gas?: number; shares: RouteShare[] }
 interface Slot { ask?: CachedLeg; bid?: CachedLeg; askWhy?: string; bidWhy?: string }
@@ -63,7 +66,7 @@ interface Slot { ask?: CachedLeg; bid?: CachedLeg; askWhy?: string; bidWhy?: str
 function legFor(displaySym: string, chain: ChainId): Leg | undefined {
   const key = tokenKeyForDisplay(displaySym);
   const dep = TOKENS[key]?.deployments[chain];
-  return dep ? { addr: dep.address as Hex, dec: dep.decimals, key } : undefined;
+  return dep ? { addr: dep.address, dec: dep.decimals, key } : undefined;
 }
 
 /** human amount → raw units (an integer; a double carries ~15 significant
@@ -90,6 +93,8 @@ export function createAggregatorAdapter(source: AggregatorSource, chain: ChainId
     kind: 'aggregator', role: 'venue', chain,
     sinceUtc: '2026-11-26', // first day tracked here (the aggregators themselves are older)
   };
+  const evm = CHAINS[chain].vm === 'evm';
+  const taker = evm ? TAKER : TAKER_SOLANA;
   let markets: AggMarket[] = [];
   const cache = new Map<string, Slot>();
   let inflight: Promise<void> | undefined;
@@ -102,7 +107,7 @@ export function createAggregatorAdapter(source: AggregatorSource, chain: ChainId
 
   const slotKey = (market: string, size: number) => `${market}|${size}`;
   const request = (m: AggMarket, side: 'buy' | 'sell', amountIn: bigint): RouteRequest => ({
-    chain, taker: TAKER, amountIn,
+    chain, taker, amountIn,
     tokenIn: side === 'buy' ? m.quote.addr : m.base.addr,
     tokenOut: side === 'buy' ? m.base.addr : m.quote.addr,
   });
@@ -139,11 +144,15 @@ export function createAggregatorAdapter(source: AggregatorSource, chain: ChainId
       }
     }
     const iv = ctx.config.verifyIntervalMs;
-    if (iv > 0 && markets.length && !source.txReturnsAmountOut && !verifyOffNoted) {
+    // the verifier executes an EVM transaction under faked balances and reads
+    // the fill from its return data: no Solana equivalent exists yet (a
+    // simulated Solana swap needs a real wallet holding the tokens).
+    const verifiable = evm && source.txReturnsAmountOut;
+    if (iv > 0 && markets.length && !verifiable && !verifyOffNoted) {
       verifyOffNoted = true;
-      ctx.note('venue.verify.unavailable', `${source.name} (${chain}): quotes are not verified by simulation — its swap transaction does not return the amount received`);
+      ctx.note('venue.verify.unavailable', `${source.name} (${chain}): quotes are not verified by simulation — ${evm ? 'its swap transaction does not return the amount received' : 'not supported on Solana yet'}`);
     }
-    if (iv > 0 && markets.length && source.txReturnsAmountOut && Date.now() - lastVerifyAt >= iv) {
+    if (iv > 0 && markets.length && verifiable && Date.now() - lastVerifyAt >= iv) {
       lastVerifyAt = Date.now();
       await verify(ctx, Math.max(...sizesUsd)).catch(() => undefined); // a failed pass just skips this round's sample
     }
@@ -176,10 +185,10 @@ export function createAggregatorAdapter(source: AggregatorSource, chain: ChainId
         if (isFailure(r)) continue; // nothing quotable to verify this round
         const built: BuiltTx | RouteFailure = r.tx ?? (source.build ? await enqueue(source, () => source.build!(req, r)) : { failure: `${source.name} offers no executable transaction` });
         if (isFailure(built)) { samples.push({ market: m.market, sizeUsd, side, failure: built.failure }); continue; }
-        const slots = await slotsFor(ctx, req.tokenIn, built.spender);
+        const slots = await slotsFor(ctx, req.tokenIn as Hex, built.spender);
         if (!slots) continue; // unverifiable leg, said so once
         const sim = await simulateRouterSwap(evmClient(ctx), {
-          taker: TAKER, sellToken: req.tokenIn, slots, sellAmountRaw: amountIn,
+          taker: TAKER, sellToken: req.tokenIn as Hex, slots, sellAmountRaw: amountIn,
           to: built.to, data: built.data, value: built.value, quotedBuy: r.amountOut,
         });
         samples.push('out' in sim

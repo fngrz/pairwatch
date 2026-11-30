@@ -150,6 +150,9 @@ export const TOKENS: Record<string, TokenInfo> = {
     symbol: 'WBTC', stable: false,
     deployments: {
       arbitrum: { address: '0x2f2a2543B76A4166549F7aaB2e75Bef0aefC5B0f', decimals: 8 },
+      // Wrapped BTC (Portal): Wormhole-bridged Ethereum WBTC — by far the deepest
+      // wrapped BTC on Solana (~$28M liquidity on 2026-11-30, cbBTC ~$18M).
+      solana: { address: '3NZ9JMVBmGAqocybic2c7LQCJScmgsAZ6vQqTDzcqmJh', decimals: 8 },
     },
   },
   CBBTC: {
@@ -545,6 +548,9 @@ export interface Product {
   markets: string[];
 }
 
+/** product id of the per-chain gas-token comparison. */
+export const NATIVE_PRODUCT = 'GAS';
+
 export const PRODUCTS: Product[] = (() => {
   const out: Product[] = [];
   for (const p of PAIRS) {
@@ -552,6 +558,15 @@ export const PRODUCTS: Product[] = (() => {
     if (!prod) { prod = { id: p.base, label: `${p.base} / USD`, markets: [] }; out.push(prod); }
     prod.markets.push(p.symbol);
   }
+  // Each chain's GAS TOKEN against USD: the one asset every chain trades
+  // deeply, and the only like-for-like row for a chain whose native asset no
+  // other chain lists (SOL). ETH chains contribute their ETH pair, BNB Chain
+  // BNB, Solana SOL. Listed first: it is the comparison that covers every chain.
+  const native = PAIRS.filter((p) => CHAIN_IDS.some((c) => {
+    const [b, q] = p.symbol.split('/');
+    return CHAINS[c].nativeSymbol === p.base && !!TOKENS[tokenKeyForDisplay(b)]?.deployments[c] && !!TOKENS[tokenKeyForDisplay(q)]?.deployments[c];
+  })).map((p) => p.symbol);
+  if (native.length) out.unshift({ id: NATIVE_PRODUCT, label: 'Gas token / USD', markets: native });
   return out;
 })();
 

@@ -36,9 +36,16 @@ describe('products and chain coverage', () => {
     expect(marketsForKey('SOL/USDC')).toEqual(['SOL/USDC']);
     expect(marketsForKey('DOGE')).toEqual([]);
   });
+  it('offers each chain\'s gas token as one product that covers every chain', () => {
+    const gas = PRODUCTS.find((p) => p.id === 'GAS')!;
+    // ETH on the ETH-gas chains, BNB on BNB Chain, SOL on Solana — and NOT
+    // BNB Chain's ETH pair, where ETH is just another token
+    expect(gas.markets).toEqual(['ETH/USDC', 'ETH/USDG', 'BNB/USDT', 'SOL/USDC']);
+    expect(PRODUCTS[0].id).toBe('GAS');
+  });
   it('expects a venue to quote only the pairs deployed on its chain', () => {
     expect(pairsOnChain('robinhood')).toEqual(['ETH/USDG']);
-    expect(pairsOnChain('solana')).toEqual(['SOL/USDC']);
+    expect(pairsOnChain('solana')).toEqual(['WBTC/USDC', 'SOL/USDC']);
     expect(pairsOnChain('arbitrum')).toEqual(['ETH/USDC', 'WBTC/USDC']);
     // BNB Chain is measured in USDT: no USDC pair is expected there
     expect(pairsOnChain('bsc')).toEqual(['ETH/USDT', 'BTCB/USDT', 'BNB/USDT']);
@@ -190,7 +197,7 @@ describe('KR percentile (against the competition)', () => {
       ...both('rh-1', 'robinhood', 9, 9, { market: 'ETH/USDG' }),          // 9  (same product, other pair)
       ...both('bsc-1', 'bsc', 1, 1, { status: 'partial', filledFull: false }), // does not fill → not in the population
     ];
-    const [kr] = krCells(venueCells(rows), 'arbitrum', [1000]);
+    const kr = krCells(venueCells(rows), 'arbitrum', [1000]).find((k) => k.product === 'ETH')!;
     expect(kr).toMatchObject({ product: 'ETH', venueId: 'arb-2', cost: 2, competitors: 4 });
     expect(kr.percentile).toBe(75); // worse: arb-1, base-2, rh-1 — of 4 others
     expect(krCells(venueCells(rows), 'solana', [1000])).toEqual([]);
