@@ -4,6 +4,11 @@ import { createUniswapV3Adapter } from './uniswap-v3.js';
 import { createUniswapV4Adapter } from './uniswap-v4.js';
 import { createAerodromeAdapter } from './aerodrome.js';
 import { createPancakeV3Adapter } from './pancake-v3.js';
+import { createWooFiAdapter } from './woofi.js';
+// import { createElfomoFiAdapter } from './elfomofi.js';
+import { createMetricAdapter } from './metric.js';
+// import { createTesseraEvmAdapter } from './tessera-evm.js';
+// import { createKipseliAdapter } from './kipseli.js';
 import { createRialtoAdapter } from './rialto.js';
 // disabled (kept for re-enablement): Solana venues quoted through Jupiter ONE
 // exchange at a time — replaced by the unrestricted Jupiter / DFlow routes
@@ -47,6 +52,25 @@ const ALL_ADAPTERS: VenueAdapter[] = [
   createUniswapV3Adapter('robinhood'),
   createUniswapV4Adapter('robinhood'),
   createRialtoAdapter(),
+  // PropAMMs quoted directly on-chain at the pinned block (see woofi.ts for
+  // what a direct quote does and does not say about a propAMM). Only venues
+  // whose real swap is SIMULATED at the block are registered (WOOFi, Metric).
+  createWooFiAdapter('arbitrum'),
+  createWooFiAdapter('robinhood'),
+  createWooFiAdapter('bsc'),
+  createMetricAdapter('arbitrum'),
+  createMetricAdapter('base'),
+  createMetricAdapter('robinhood'),
+  createMetricAdapter('bsc'),
+  // Built but NOT registered (user decision 2026-11-30): a venue that can only
+  // be QUOTED stays out until its swap can be simulated.
+  //  - ElfomoFi (elfomofi.ts): priced from its helper's depth levels.
+  //  - Tessera (tessera-evm.ts): quote view only; dormant since 2026-11-07.
+  //  - Kipseli (kipseli.ts): its swap needs data signed by Kipseli's API for a
+  //    whitelisted address.
+  // createElfomoFiAdapter('base'), createElfomoFiAdapter('robinhood'), createElfomoFiAdapter('bsc'),
+  // createTesseraEvmAdapter('base'), createTesseraEvmAdapter('robinhood'), createTesseraEvmAdapter('bsc'),
+  // createKipseliAdapter('base'), createKipseliAdapter('robinhood'), createKipseliAdapter('bsc'),
   // Aggregators — what a trader gets by sending the size to a router. One
   // venue per source per chain (venues/aggregator/).
   createAggregatorAdapter(kyberswap, 'arbitrum'),

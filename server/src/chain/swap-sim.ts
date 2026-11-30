@@ -36,7 +36,12 @@ export interface PoolKey { currency0: Address; currency1: Address; fee: number; 
 export type SwapLeg =
   | { kind: 'v3'; pool: Address; tokenIn: Address; tokenOut: Address; amountIn: bigint }
   /** tokenIn is the zero address for native ETH. */
-  | { kind: 'v4'; manager: Address; key: PoolKey; zeroForOne: boolean; tokenIn: Address; amountIn: bigint };
+  | { kind: 'v4'; manager: Address; key: PoolKey; zeroForOne: boolean; tokenIn: Address; amountIn: bigint }
+  /** any other venue: the executor sends `amountIn` of tokenIn to `fund` (or
+   *  approves it, when `approve`), calls `target` with `data`, and measures
+   *  its own tokenOut balance change. `data` must direct the output to
+   *  SWAP_EXECUTOR. */
+  | { kind: 'call'; tokenIn: Address; tokenOut: Address; amountIn: bigint; fund: Address; approve: boolean; target: Address; data: Hex };
 
 export type SwapSimResult = { out: bigint; gas: number } | { failure: string };
 
@@ -57,6 +62,7 @@ const executorAbi = parseAbi([
   'struct PoolKey { address currency0; address currency1; uint24 fee; int24 tickSpacing; address hooks; }',
   'function simV3(address pool, address tokenIn, bool zeroForOne, uint256 amountIn) returns (uint256 amountOut, uint256 gasUsed)',
   'function simV4(address manager, PoolKey key, bool zeroForOne, uint256 amountIn) returns (uint256 amountOut, uint256 gasUsed)',
+  'function simCall(address tokenIn, address tokenOut, uint256 amountIn, address fund, bool approve, address target, bytes data) returns (uint256 amountOut, uint256 gasUsed)',
 ]);
 const multicallAbi = parseAbi([
   'struct Call3 { address target; bool allowFailure; bytes callData; }',
@@ -143,6 +149,9 @@ function revertText(data: Hex): string {
 function legCalldata(l: SwapLeg): Hex {
   if (l.kind === 'v3') {
     return encodeFunctionData({ abi: executorAbi, functionName: 'simV3', args: [l.pool, l.tokenIn, l.tokenIn.toLowerCase() < l.tokenOut.toLowerCase(), l.amountIn] });
+  }
+  if (l.kind === 'call') {
+    return encodeFunctionData({ abi: executorAbi, functionName: 'simCall', args: [l.tokenIn, l.tokenOut, l.amountIn, l.fund, l.approve, l.target, l.data] });
   }
   return encodeFunctionData({ abi: executorAbi, functionName: 'simV4', args: [l.manager, l.key, l.zeroForOne, l.amountIn] });
 }

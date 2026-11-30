@@ -100,9 +100,44 @@ contract SwapExecutor {
         return abi.encode(out);
     }
 
+    // ── Anything else (propAMMs, v2-style pairs): fund, call, measure ──
+    //
+    // The venue's own swap entry point is called with calldata the adapter
+    // built; the executor only supplies the input token — TRANSFERRED to `fund`
+    // first (pools that read their own balance: WOOFi, v2 pairs) or APPROVED to
+    // it (pools that pull) — and measures what arrived. The output is the
+    // executor's tokenOut balance change, so no venue-specific return decoding.
+
+    function simCall(address tokenIn, address tokenOut, uint256 amountIn, address fund, bool approve, address target, bytes calldata data)
+        external returns (uint256 amountOut, uint256 gasUsed)
+    {
+        try this.runCall(tokenIn, tokenOut, amountIn, fund, approve, target, data) {} catch (bytes memory r) { return _result(r); }
+    }
+
+    function runCall(address tokenIn, address tokenOut, uint256 amountIn, address fund, bool approve, address target, bytes calldata data) external {
+        uint256 before = _balance(tokenOut);
+        uint256 g = gasleft();
+        if (approve) {
+            (bool okA, ) = tokenIn.call(abi.encodeWithSelector(0x095ea7b3, fund, amountIn));
+            require(okA, "approve failed");
+        } else {
+            _pay(tokenIn, fund, amountIn);
+        }
+        (bool ok, bytes memory ret) = target.call(data);
+        uint256 used = g - gasleft();
+        if (!ok) { assembly { revert(add(ret, 32), mload(ret)) } }
+        revert Result(_balance(tokenOut) - before, used);
+    }
+
     receive() external payable {}
 
     // ── internals ──
+
+    function _balance(address token) private view returns (uint256 bal) {
+        (bool ok, bytes memory ret) = token.staticcall(abi.encodeWithSelector(0x70a08231, address(this)));
+        require(ok && ret.length >= 32, "balanceOf failed");
+        bal = abi.decode(ret, (uint256));
+    }
 
     /// transfer that tolerates tokens returning nothing.
     function _pay(address token, address to, uint256 amount) private {
