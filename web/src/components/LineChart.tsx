@@ -7,10 +7,13 @@ import { ChainLogo } from './ui';
  * Explore (cost against size, log x). Each point is one stored value — the
  * chart never interpolates across a null (a tick/size with no fill is a GAP).
  *
- * Identity is never colour alone: the legend sits to the right of the plot
- * (it wraps underneath when the panel is narrow), the hover crosshair lists
- * every series by name with its exact value, and pointing at a legend entry
- * dims the other lines.
+ * The legend to the right of the plot names only what the
+ * encodings mean — one entry per chain × venue type present (colour = chain,
+ * line style = type; user decision 2026-11-30), never one per series. The
+ * individual series are named by the hover readout — every series with its
+ * line style, chain mark and exact value at the hovered x. The line nearest
+ * the pointer is singled out (the others dim, its row is marked), so identity
+ * is never colour alone.
  */
 
 export interface ChartSeries {
@@ -23,6 +26,10 @@ export interface ChartSeries {
   name?: string;
   /** SVG stroke-dasharray — line TYPE carries the venue class. */
   dash?: string;
+  /** the venue class in words ("AMM"), for the legend. */
+  kind?: string;
+  /** where that class sorts inside a chain's legend entry (lower first). */
+  kindRank?: number;
   points: { x: number; y: number | null }[];
 }
 
@@ -178,6 +185,16 @@ export function LineChart({ series, xScale, xFmt, xTitle, xSub, markX, onPick, x
   const onMove = (e: React.MouseEvent) => {
     const x = nearest(e);
     setHoverX(x);
+    // the line nearest the pointer at this x, if one is within reach
+    const py = e.clientY - wrapRef.current!.getBoundingClientRect().top;
+    let near: string | null = null, nd = 16;
+    for (const s of series) {
+      const y = s.points.find((p) => p.x === x)?.y;
+      if (y == null) continue;
+      const dd = Math.abs(Math.min(Math.max(ty(y), M.t), M.t + ph) - py);
+      if (dd < nd) { nd = dd; near = s.id; }
+    }
+    setHot(near);
     if (dragging.current && onPick) onPick(x); // drag = scrub
   };
   const hoverRows = hoverX == null ? [] : series
@@ -185,10 +202,19 @@ export function LineChart({ series, xScale, xFmt, xTitle, xSub, markX, onPick, x
     .sort((a, b) => (a.y ?? Infinity) - (b.y ?? Infinity));
   const tipScale = washScale(hoverRows.map((r) => r.y).filter((y): y is number => y != null));
   const tipLeft = hoverX == null ? 0 : tx(hoverX);
+  // legend: chains in series order, each with the venue types it has
+  const legend: { chain: NonNullable<ChartSeries['chain']>; color: string; kinds: { kind: string; dash?: string; rank: number }[] }[] = [];
+  for (const s of series) {
+    if (!s.chain || !s.kind) continue;
+    let g = legend.find((l) => l.chain.id === s.chain!.id);
+    if (!g) { g = { chain: s.chain, color: s.color, kinds: [] }; legend.push(g); }
+    if (!g.kinds.some((k) => k.kind === s.kind)) g.kinds.push({ kind: s.kind, dash: s.dash, rank: s.kindRank ?? 0 });
+  }
+  for (const g of legend) g.kinds.sort((a, b) => a.rank - b.rank);
 
   return (
     <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'flex-start' }}>
-      <div ref={wrapRef} style={{ position: 'relative', height, overflowX: 'clip', overflowY: 'visible', flex: '1 1 420px', minWidth: 0, cursor: onPick ? 'pointer' : 'default', userSelect: 'none' }} onMouseMove={onMove} onMouseLeave={() => { setHoverX(null); dragging.current = false; }}
+      <div ref={wrapRef} style={{ position: 'relative', height, overflowX: 'clip', overflowY: 'visible', flex: '1 1 420px', minWidth: 0, cursor: onPick ? 'pointer' : 'default', userSelect: 'none' }} onMouseMove={onMove} onMouseLeave={() => { setHoverX(null); setHot(null); dragging.current = false; }}
         onMouseDown={onPick ? (e) => { dragging.current = true; onPick(nearest(e)); } : undefined} onMouseUp={() => { dragging.current = false; }}>
         <svg width={w} height={height} role="img" aria-label="line chart" style={{ display: 'block' }}>
           <defs><clipPath id={clipId}><rect x={M.l} y={M.t - 2} width={pw} height={ph + 4} /></clipPath></defs>
@@ -239,8 +265,9 @@ export function LineChart({ series, xScale, xFmt, xTitle, xSub, markX, onPick, x
               const wash = !tone ? undefined
                 : `linear-gradient(to right, transparent, color-mix(in srgb, color-mix(in oklch, var(--red) ${Math.round(tone.red * 100)}%, var(--green)) ${tone.outlier ? 46 : 34}%, transparent))`;
               return (
-                <div key={s.id} style={{ display: 'flex', alignItems: 'stretch', color: C.text2, height: 30 }}>
+                <div key={s.id} style={{ display: 'flex', alignItems: 'stretch', color: hot === s.id ? C.textStrong : C.text2, fontWeight: hot === s.id ? 700 : 400, height: 26, boxShadow: hot === s.id ? 'inset 3px 0 0 var(--accent)' : undefined }}>
                   <span style={{ display: 'flex', alignItems: 'center', gap: 8, flex: 1, padding: '0 18px 0 14px' }}>
+                    <svg width={18} height={4} aria-hidden style={{ flex: 'none' }}><line x1={0} x2={18} y1={2} y2={2} stroke={s.color} strokeWidth={2} strokeDasharray={s.dash} /></svg>
                     {s.chain
                       ? <span title={s.chain.name} style={{ display: 'flex' }}><ChainLogo chain={s.chain.id} name={s.chain.name} color={s.color} size={18} /></span>
                       : <span style={{ width: 10, height: 10, borderRadius: 2, background: s.color, flex: 'none' }} />}
@@ -257,14 +284,22 @@ export function LineChart({ series, xScale, xFmt, xTitle, xSub, markX, onPick, x
           </div>
         )}
       </div>
-      <div style={{ flex: '0 0 200px', display: 'flex', flexDirection: 'column', gap: 7, padding: `${M.t}px 12px 8px 6px`, fontSize: 12, color: C.text3 }}>
-        {series.map((s) => (
-          <span key={s.id} onMouseEnter={() => setHot(s.id)} onMouseLeave={() => setHot(null)}
-            style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'default', whiteSpace: 'nowrap', color: hot === s.id ? C.text : C.text3 }}>
-            <svg width={16} height={4} aria-hidden style={{ flex: 'none' }}><line x1={0} x2={16} y1={2} y2={2} stroke={s.color} strokeWidth={2} strokeDasharray={s.dash} /></svg>{s.chain && <span title={s.chain.name} style={{ display: 'flex' }}><ChainLogo chain={s.chain.id} name={s.chain.name} color={s.color} size={16} /></span>}{s.chain ? s.name ?? s.label : s.label}
-          </span>
-        ))}
-      </div>
+      {legend.length > 0 && (
+        <div style={{ flex: '0 0 150px', display: 'flex', flexDirection: 'column', gap: 14, padding: `${M.t}px 12px 8px 10px`, fontSize: 12, color: C.text3 }}>
+          {legend.map((g) => (
+            <div key={g.chain.id} style={{ display: 'flex', flexDirection: 'column', gap: 6, whiteSpace: 'nowrap' }}>
+              <span style={{ display: 'flex', alignItems: 'center', gap: 6, color: C.text2, fontWeight: 600 }}>
+                <ChainLogo chain={g.chain.id} name={g.chain.name} color={g.color} size={16} />{g.chain.name}
+              </span>
+              {g.kinds.map((k) => (
+                <span key={k.kind} style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <svg width={22} height={4} aria-hidden style={{ flex: 'none' }}><line x1={0} x2={22} y1={2} y2={2} stroke={g.color} strokeWidth={2} strokeDasharray={k.dash} /></svg>{k.kind}
+                </span>
+              ))}
+            </div>
+          ))}
+        </div>
+      )}
     </div>
   );
 }

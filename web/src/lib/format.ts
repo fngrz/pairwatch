@@ -77,15 +77,30 @@ export function fmtBps(x: number, signed = false): string {
 }
 
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-/** '25 Nov 16:15' (UTC) — a tick's clock time. */
+/**
+ * Clock times are shown in the BROWSER's timezone (user decision 2026-11-30);
+ * the data itself is keyed by UTC quarter hours. `TZ` names the zone next to a
+ * time ("EST", or "GMT+5:30" where the zone has no short name).
+ */
+export const TZ: string = (() => {
+  try {
+    return new Intl.DateTimeFormat(undefined, { timeZoneName: 'short' }).formatToParts(new Date()).find((p) => p.type === 'timeZoneName')?.value ?? 'local';
+  } catch { return 'local'; }
+})();
+/** a timestamp shifted so that UTC arithmetic on it reads the local wall clock
+ *  (for "is this a round local hour / local midnight" tests). */
+export function localMs(ts: number): number {
+  return ts - new Date(ts).getTimezoneOffset() * 60_000;
+}
+/** '25 Nov 16:15' — a tick's clock time, local. */
 export function fmtTick(ts: number): string {
   const d = new Date(ts);
-  return `${d.getUTCDate()} ${MONTHS[d.getUTCMonth()]} ${String(d.getUTCHours()).padStart(2, '0')}:${String(d.getUTCMinutes()).padStart(2, '0')}`;
+  return `${d.getDate()} ${MONTHS[d.getMonth()]} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 }
-/** '16:15' (UTC). */
+/** '16:15', local. */
 export function fmtHm(ts: number): string {
   const d = new Date(ts);
-  return `${String(d.getUTCHours()).padStart(2, '0')}:${String(d.getUTCMinutes()).padStart(2, '0')}`;
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 }
 /** '12m' / '3h 05m' / '2d 4h'. */
 export function fmtAge(ms: number): string {

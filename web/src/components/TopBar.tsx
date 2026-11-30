@@ -1,7 +1,7 @@
 import { C, SANS, LOGO_PURPLE } from '../theme';
 import { useDashboard, STALE_AFTER_MS } from '../store';
 import { useViewport } from '../lib/viewport';
-import { fmtAge, fmtTick } from '../lib/format';
+import { fmtAge, fmtTick, TZ } from '../lib/format';
 
 export function TopBar() {
   const d = useDashboard();
@@ -28,7 +28,7 @@ export function TopBar() {
 
       <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: mobile ? 10 : 15, fontSize: 10, color: C.dim2 }}>
         <span style={{ display: 'flex', alignItems: 'center', gap: 6, whiteSpace: 'nowrap' }}
-          title={tick ? `last complete snapshot: ${fmtTick(tick.tickTs)} UTC${age != null ? ` · ${fmtAge(age)} ago` : ''}${stale ? ' — more than 15 minutes old' : ''}` : undefined}>
+          title={tick ? `last complete snapshot: ${fmtTick(tick.tickTs)} ${TZ}${age != null ? ` · ${fmtAge(age)} ago` : ''}${stale ? ' — more than 15 minutes old' : ''}` : undefined}>
           {stale && <span role="img" aria-label="more than 15 minutes old" style={{ width: 8, height: 8, borderRadius: '50%', background: C.red }} />}
           {tick ? <>last updated: <span style={{ color: C.text }}>{age != null && age >= 60_000 ? `${fmtAge(age)} ago` : 'just now'}</span></> : d.error ? <span style={{ color: C.red }}>API unreachable</span> : 'no snapshot yet'}
         </span>

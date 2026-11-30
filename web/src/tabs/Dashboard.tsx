@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import {
   chainMatrix,
   type ChainCell, type ChainMatrix, type HistoryResponse, type MatrixResponse, type TickInfo, type VenueCell, type VenueMatrixResponse, type WindowStat,
@@ -8,7 +8,7 @@ import { C, KIND_LABEL, chainColor } from '../theme';
 import { Panel, SectionHead, MoreInfo, ChainLogo, MultiSelect, Select, PAGE_PAD } from '../components/ui';
 import { LineChart, type ChartSeries } from '../components/LineChart';
 import { fetchHistory, fetchMatrix, fetchTicks, fetchVenueMatrix } from '../lib/api';
-import { fmtBps, fmtHm, fmtTick, sizeLabel } from '../lib/format';
+import { fmtBps, fmtHm, fmtTick, localMs, sizeLabel, TZ } from '../lib/format';
 
 /**
  * The whole dashboard, one long page under one filter bar:
@@ -25,14 +25,81 @@ import { fmtBps, fmtHm, fmtTick, sizeLabel } from '../lib/format';
  * So there are two time controls, each with one job: TIME picks the span, the
  * slider picks a moment inside it for the venue-level views.
  *
- * Lines are coloured by CHAIN; propAMMs are dashed; the legend sits beside the
- * plot and the hover readout names every line, so two venues of one chain are
- * never told apart by colour alone.
+ * Lines are coloured by CHAIN; propAMMs are dashed. The legend beside each
+ * chart lists chain × type only; the hover readout names every line and marks the one under the
+ * pointer, so two venues of one chain are never told apart by colour alone.
  */
 
 const DAY = 86_400_000;
 /** the page's content column; wider tables scroll sideways inside their panel. */
 const CONTENT_MAX = 960;
+
+/** one "label: value" line of a hover card; values line up on the right. */
+function TipRow({ label, value, color }: { label: string; value: string; color?: string }) {
+  return (
+    <div style={{ display: 'flex', justifyContent: 'space-between', gap: 14 }}>
+      <span style={{ color: C.text3 }}>{label}:</span><span style={{ color: color ?? C.textStrong, fontWeight: 600 }}>{value}</span>
+    </div>
+  );
+}
+
+/**
+ * The hover card of a cost cell, in both overviews: what was traded, then the
+ * cost as a sum — price (vs the reference; it can be negative) + gas = total —
+ * and the gap to the best in the column. `children` is the card's last block.
+ */
+function CostCard({ title, cost, gas, delta, bestText, children }: { title: string; cost: number; gas: number | null | undefined; delta: number | null; bestText: string; children?: ReactNode }) {
+  const bps = (x: number | null): string => (x == null ? '—' : `${fmtBps(x)} bps`);
+  return (
+    <>
+      <div style={{ fontSize: 15, fontWeight: 700, color: C.textStrong, marginBottom: 8 }}>{title}</div>
+      <TipRow label="Price" value={bps(gas == null ? null : cost - gas)} />
+      <TipRow label="Gas" value={bps(gas ?? null)} />
+      <div style={{ borderTop: `1px solid ${C.line2}`, marginTop: 4, paddingTop: 4 }}><TipRow label="Total EQ" value={bps(cost)} /></div>
+      {delta != null && (
+        <div style={{ margin: '8px 0' }}>
+          {delta > 0 ? <TipRow label="From best" value={`+${fmtBps(delta)} bps`} color={C.red} /> : <div style={{ color: C.green, fontWeight: 600 }}>{bestText}</div>}
+        </div>
+      )}
+      {children}
+    </>
+  );
+}
+
+const H = 3_600_000;
+/** [labelled step, unlabelled step] choices for the slider's scale, finest first. */
+const SCALE_STEPS: [number, number][] = [[H, H / 4], [3 * H, H], [6 * H, 2 * H], [12 * H, 3 * H], [24 * H, 6 * H], [48 * H, 12 * H], [168 * H, 24 * H]];
+/** half the native range thumb: its centre travels this far short of each end. */
+const THUMB_R = 8;
+
+/**
+ * The time scale under the snapshot slider: a tick at every round moment and a
+ * label at the coarser ones, in the browser's timezone. The slider moves one SNAPSHOT per step, not
+ * one minute, so a tick sits at its snapshot's stop — across a gap in the
+ * collection the scale is not linear in time, and a round moment with no
+ * snapshot gets no tick.
+ */
+function SliderScale({ stops }: { stops: number[] }) {
+  if (stops.length < 2) return null;
+  const span = stops[stops.length - 1] - stops[0];
+  const [major, minor] = SCALE_STEPS.find(([m]) => span / m <= 8) ?? SCALE_STEPS[SCALE_STEPS.length - 1];
+  // round moments are judged on the LOCAL wall clock (a zone can sit 30 or 45 minutes off UTC)
+  const marks = stops.map((ts, i) => ({ ts, i, lt: localMs(ts) })).filter(({ lt }) => lt % minor === 0);
+  const label = (ts: number): string => (major >= 24 * H || localMs(ts) % (24 * H) === 0 ? fmtTick(ts).replace(/ \d\d:\d\d$/, '') : fmtHm(ts));
+  return (
+    <div aria-hidden style={{ position: 'relative', height: 26, margin: `2px ${THUMB_R}px 0`, fontSize: 10, color: C.text3 }}>
+      {marks.map(({ ts, i, lt }) => {
+        const big = lt % major === 0;
+        return (
+          <span key={ts} style={{ position: 'absolute', left: `${(i / (stops.length - 1)) * 100}%`, top: 0, transform: 'translateX(-50%)', display: 'flex', flexDirection: 'column', alignItems: 'center', whiteSpace: 'nowrap' }}>
+            <span style={{ width: 1, height: big ? 7 : 4, background: big ? C.text3 : C.line }} />
+            {big && <span style={{ marginTop: 2 }}>{label(ts)}</span>}
+          </span>
+        );
+      })}
+    </div>
+  );
+}
 
 /** x ticks for the time chart: evenly spaced back from the last snapshot, on a
  *  step that is a whole number of 15-minute snapshots and leaves ≤ 7 labels. */
@@ -85,7 +152,7 @@ export function DashboardTab() {
   const [groupBy, setGroupBy] = useState<'chain' | 'type'>('chain');
   const [stat, setStat] = useState<WindowStat>('median');
   const [venueWin, setVenueWin] = useState<VenueMatrixResponse | null>(null);
-  const [tip, setTip] = useState<{ x: number; y: number; lines: string[] } | null>(null);
+  const [tip, setTip] = useState<{ x: number; y: number; lines: string[]; body?: ReactNode } | null>(null);
   const [windowed, setWindowed] = useState<MatrixResponse | null>(null);
   const [hist, setHist] = useState<HistoryResponse | null>(null);
   const [histErr, setHistErr] = useState<string | null>(null);
@@ -169,12 +236,12 @@ export function DashboardTab() {
   }, [product.id, size, span?.from, span?.to]);
 
   const timeSeries: ChartSeries[] = useMemo(() => shown.map((v) => ({
-    id: v.key, label: v.label, name: v.name, chain: { id: v.chain, name: d.chainName(v.chain) }, color: chainColor(v.chain, d.theme), dash: KIND_DASH[v.kindOf],
+    id: v.key, label: v.label, name: v.name, chain: { id: v.chain, name: d.chainName(v.chain) }, color: chainColor(v.chain, d.theme), dash: KIND_DASH[v.kindOf], kind: KIND_LABEL[v.kindOf] ?? v.kindOf, kindRank: KIND_ORDER.indexOf(v.kindOf),
     points: (hist?.points ?? []).map((p) => ({ x: p.tickTs, y: p.venues[v.key] ?? null })),
   })), [shown, hist, d.theme]);
 
   const sizeSeries: ChartSeries[] = useMemo(() => shown.map((v) => ({
-    id: v.key, label: v.label, name: v.name, chain: { id: v.chain, name: d.chainName(v.chain) }, color: chainColor(v.chain, d.theme), dash: KIND_DASH[v.kindOf],
+    id: v.key, label: v.label, name: v.name, chain: { id: v.chain, name: d.chainName(v.chain) }, color: chainColor(v.chain, d.theme), dash: KIND_DASH[v.kindOf], kind: KIND_LABEL[v.kindOf] ?? v.kindOf, kindRank: KIND_ORDER.indexOf(v.kindOf),
     points: d.sizes.map((s) => ({ x: s, y: sliderCells.find((c) => `${c.venueId}|${c.market}` === v.key && c.sizeUsd === s)?.cellCost ?? null })),
   })), [shown, sliderCells, d.sizes, d.theme]);
 
@@ -243,9 +310,9 @@ export function DashboardTab() {
   };
   /** chart tooltip header: the pair and the trade size — "ETH/USD • $10K". */
   const tipHead = (s: number): string => `${product.label.replace(/\s+/g, '')} • ${sizeLabel(s).toUpperCase()}`;
-  const showTip = (e: React.MouseEvent | React.FocusEvent, lines: string[]) => {
+  const showTip = (e: React.MouseEvent | React.FocusEvent, lines: string[], body?: ReactNode) => {
     const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
-    setTip({ x: r.left + r.width / 2, y: r.bottom + 6, lines });
+    setTip({ x: r.left + r.width / 2, y: r.bottom + 6, lines, body });
   };
 
   const histFrom = hist?.points.length ? hist.points[0].tickTs : null;
@@ -257,8 +324,8 @@ export function DashboardTab() {
   const today = dayOf(Date.now());
   const selText = shown.length === venueKeys.length ? 'all venues' : `${shown.length} of ${venueKeys.length} venues selected`;
   const viewNote = !d.range
-    ? (tick ? `snapshot ${fmtTick(tick.tickTs)} UTC` : 'no snapshot yet')
-    : windowed ? `median of ${windowed.ticks} snapshot${windowed.ticks === 1 ? '' : 's'} · ${fmtTick(windowed.from)} → ${fmtTick(windowed.to)} UTC` : 'loading…';
+    ? (tick ? `snapshot ${fmtTick(tick.tickTs)} ${TZ}` : 'no snapshot yet')
+    : windowed ? `median of ${windowed.ticks} snapshot${windowed.ticks === 1 ? '' : 's'} · ${fmtTick(windowed.from)} → ${fmtTick(windowed.to)} ${TZ}` : 'loading…';
   return (
     <div style={{ padding: `14px ${PAGE_PAD}px 0`, display: 'flex', flexDirection: 'column', gap: 12, maxWidth: CONTENT_MAX, margin: '0 auto', boxSizing: 'content-box' }}>
       {/* ── the one filter bar ── */}
@@ -320,16 +387,18 @@ export function DashboardTab() {
                       );
                     }
                     const v = cell.venueId ? d.venuesById[cell.venueId] : undefined;
-                    const lines = [
-                      cell.venueId ? `best venue: ${v?.name ?? cell.venueId} · ${cell.market}` : `median of the best venue over ${cell.filled} of ${cell.total} snapshots`,
-                      `${fmtBps(cell.cost)} bps incl. ${cell.gasBps == null ? '?' : fmtBps(cell.gasBps)} bps gas · rank #${cell.rank} · ${cell.deltaBest ? `+${fmtBps(cell.deltaBest)} bps from the best chain` : 'the best chain at this size'}`,
-                      'click to chart this size below',
-                    ];
+                    const card = (
+                      <CostCard title={`${cell.market ?? product.label} • ${sizeLabel(s)}`} cost={cell.cost} gas={cell.gasBps} delta={cell.deltaBest ?? 0} bestText="Best chain at this size">
+                        {cell.venueId
+                          ? <div style={{ color: C.text3 }}>Best Venue: <b style={{ color: C.textStrong }}>{v?.name ?? cell.venueId}</b></div>
+                          : <div style={{ color: C.text3 }}>Median of the best venue over {cell.filled} of {cell.total} snapshots</div>}
+                      </CostCard>
+                    );
                     return (
                       <td key={s} style={{ padding: 0, borderLeft: `1px solid ${C.line3}` }}>
                         <button type="button" onClick={() => d.set('size', s)}
                           aria-label={`${d.chainName(c)} ${sizeLabel(s)}: ${fmtBps(cell.cost)} bps, rank ${cell.rank}`}
-                          onMouseEnter={(e) => showTip(e, lines)} onMouseLeave={() => setTip(null)} onFocus={(e) => showTip(e, lines)} onBlur={() => setTip(null)}
+                          onMouseEnter={(e) => showTip(e, [], card)} onMouseLeave={() => setTip(null)} onFocus={(e) => showTip(e, [], card)} onBlur={() => setTip(null)}
                           style={{ display: 'block', width: '100%', height: 46, padding: '5px 10px', textAlign: 'right', cursor: 'pointer', background: cellBg(cell, s) }}>
                           <div style={{ fontSize: 13, fontWeight: 600, color: C.textStrong }}>{fmtBps(cell.cost)}</div>
                           <div style={{ fontSize: 9, color: C.text3, marginTop: 2, whiteSpace: 'nowrap' }}>
@@ -357,10 +426,10 @@ export function DashboardTab() {
             <div>A gap means the venue did not fill {sizeLabel(size)} at that snapshot.</div>
           </MoreInfo>} />
         <div style={{ padding: '12px 0 6px' }}>
-          <LineChart series={timeSeries} xScale="time" focus height={320}
+          <LineChart series={timeSeries} xScale="time" focus height={460}
             markX={!agg && stopTs !== lastStop ? stopTs : null}
             xTicks={histTo != null && histFrom != null ? agoTicks(histFrom, histTo) : undefined}
-            xFmt={xLabel} xTitle={() => tipHead(size)} xSub={(x) => `${!d.range ? `${agoLabel((histTo ?? x) - x, longAxis)} · ` : ''}snapshot ${fmtTick(x)} UTC`}
+            xFmt={xLabel} xTitle={() => tipHead(size)} xSub={(x) => `${!d.range ? `${agoLabel((histTo ?? x) - x, longAxis)} · ` : ''}snapshot ${fmtTick(x)} ${TZ}`}
             empty={histErr ? `history unavailable — ${histErr}` : !hist ? 'loading…' : shown.length ? 'no selected venue fills this size in the range' : 'no venue selected'} />
         </div>
       </Panel>
@@ -369,11 +438,11 @@ export function DashboardTab() {
       <Panel>
         <SectionHead title="Cost Against Size" right={
           <MoreInfo label="About cost against size">
-            <div>One line per venue at the snapshot being shown{snapTick ? ` (${fmtTick(snapTick.tickTs)} UTC)` : ''}. The size axis is logarithmic.</div>
+            <div>One line per venue at the snapshot being shown{snapTick ? ` (${fmtTick(snapTick.tickTs)} ${TZ})` : ''}. The size axis is logarithmic.</div>
             <div>A line stops where the venue no longer fills the full size — the gap is real, not interpolated.</div>
           </MoreInfo>} />
         <div style={{ padding: '12px 0 6px' }}>
-          <LineChart series={sizeSeries} xScale="log" xTicks={d.sizes} focus height={340} xFmt={sizeLabel} xTitle={(x) => tipHead(x)}
+          <LineChart series={sizeSeries} xScale="log" xTicks={d.sizes} focus height={460} xFmt={sizeLabel} xTitle={(x) => tipHead(x)}
             empty={shown.length ? 'no selected venue fills any size at this snapshot' : 'no venue selected'} />
         </div>
       </Panel>
@@ -430,9 +499,19 @@ export function DashboardTab() {
                         const lines = cell.cost == null
                           ? [cell.reason ?? 'no value', ...(cell.buy != null || cell.sell != null ? [sides] : [])]
                           : [sides, ...(delta != null ? [delta > 0 ? `+${fmtBps(delta)} bps from the cheapest venue at this size` : 'the cheapest venue at this size'] : []), ...(cell.total != null ? [`${STAT_LABEL[stat].toLowerCase()} over the span · filled in ${cell.filled} of ${cell.total} snapshots`] : [])];
+                        // a priced cell gets the same card as the Chain Overview, plus its two sides
+                        const card = cell.cost == null ? undefined : (
+                          <CostCard title={`${v.name} • ${sizeLabel(s)}`} cost={cell.cost} gas={cell.gas} delta={delta} bestText="Cheapest venue at this size">
+                            <div style={{ color: C.text3 }}>{market} on {d.chainName(v.chain)}</div>
+                            <TipRow label="Buy" value={cell.buy == null ? '—' : `${fmtBps(cell.buy)} bps`} />
+                            <TipRow label="Sell" value={cell.sell == null ? '—' : `${fmtBps(cell.sell)} bps`} />
+                            {cell.total != null && <div style={{ color: C.text3, marginTop: 6 }}>{STAT_LABEL[stat]} over the span · filled in {cell.filled} of {cell.total}</div>}
+                          </CostCard>
+                        );
+                        const tipIn = (e: React.MouseEvent | React.FocusEvent) => (card ? showTip(e, [], card) : showTip(e, lines));
                         return (
                           <td key={s} tabIndex={0} aria-label={`${label}: ${cell.cost == null ? `empty — ${lines[0]}` : `${fmtBps(cell.cost)} bps`}`}
-                            onMouseEnter={(e) => showTip(e, lines)} onMouseLeave={() => setTip(null)} onFocus={(e) => showTip(e, lines)} onBlur={() => setTip(null)}
+                            onMouseEnter={tipIn} onMouseLeave={() => setTip(null)} onFocus={tipIn} onBlur={() => setTip(null)}
                             style={{ padding: '7px 10px', textAlign: 'right', borderLeft: `1px solid ${C.line3}`, whiteSpace: 'nowrap', background: fill }}>
                             {cell.cost == null
                               ? <div style={{ fontSize: 13, color: C.faint2 }}>–</div>
@@ -453,12 +532,15 @@ export function DashboardTab() {
         {/* the slider: one stop per snapshot in the span; Aggregate takes its place */}
         <div style={{ display: 'flex', alignItems: 'center', gap: 14, flexWrap: 'wrap', padding: '10px 12px', borderTop: `1px solid ${C.line}`, fontSize: 11, color: C.text2 }}>
           <span style={{ flex: 'none', minWidth: 150, color: agg ? C.faint : C.text, fontWeight: 600 }}>
-            {stopTs == null ? 'no snapshot in this span' : `${fmtTick(stopTs)} UTC`}
+            {stopTs == null ? 'no snapshot in this span' : `${fmtTick(stopTs)} ${TZ}`}
             {!agg && stopTs != null && stopTs === lastStop && <span style={{ color: C.text3, fontWeight: 400 }}> · {d.range ? 'last in range' : 'latest'}</span>}
           </span>
-          <input type="range" aria-label="snapshot shown in the venue overview" min={0} max={Math.max(0, ticks.length - 1)} step={1} value={stopIdx}
-            disabled={agg || ticks.length < 2} onChange={(e) => setPos(ticks[Number(e.target.value)]?.tickTs ?? null)}
-            style={{ flex: '1 1 260px', accentColor: 'var(--accent)', opacity: agg ? 0.4 : 1 }} />
+          <div style={{ flex: '1 1 260px', minWidth: 0, opacity: agg ? 0.4 : 1 }}>
+            <input type="range" aria-label="snapshot shown in the venue overview" min={0} max={Math.max(0, ticks.length - 1)} step={1} value={stopIdx}
+              disabled={agg || ticks.length < 2} onChange={(e) => setPos(ticks[Number(e.target.value)]?.tickTs ?? null)}
+              style={{ display: 'block', width: '100%', margin: 0, accentColor: 'var(--accent)' }} />
+            <SliderScale stops={ticks.map((t) => t.tickTs)} />
+          </div>
           <span style={{ flex: 'none', fontSize: 10, color: C.text3 }}>{ticks.length} snapshot{ticks.length === 1 ? '' : 's'}</span>
           <label style={{ flex: 'none', display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
             <input type="checkbox" checked={agg} onChange={(e) => setAgg(e.target.checked)} style={{ accentColor: 'var(--accent)' }} />
@@ -473,10 +555,12 @@ export function DashboardTab() {
 
       {tip && (
         <div role="tooltip" style={{
-          position: 'fixed', left: Math.max(8, Math.min(tip.x - 150, window.innerWidth - 316)), top: tip.y, width: 300, zIndex: 90, pointerEvents: 'none',
-          background: C.panel, border: `1px solid ${C.line}`, borderRadius: 4, padding: '8px 10px', fontSize: 10, lineHeight: 1.5,
+          position: 'fixed', left: Math.max(158, Math.min(tip.x, window.innerWidth - 166)), transform: 'translateX(-50%)',
+          top: tip.y, width: 'max-content', maxWidth: 300, zIndex: 90, pointerEvents: 'none',
+          background: C.panel, border: `1px solid ${C.line}`, borderRadius: 6, padding: '12px 14px', fontSize: 13, lineHeight: 1.55,
           color: C.text2, boxShadow: '0 6px 24px rgba(0,0,0,0.18)',
         }}>
+          {tip.body}
           {tip.lines.map((l, i) => <div key={i} style={{ color: i === tip.lines.length - 1 && tip.lines.length > 1 ? C.faint : C.text2 }}>{l}</div>)}
         </div>
       )}
