@@ -199,16 +199,10 @@ export function DashboardTab() {
       const costs = rows.map((r) => r.cells.get(s)!.cost).filter((c): c is number => c != null);
       return [s, costs.length > 1 ? Math.min(...costs) : null] as const;
     }));
-    // the fill scale, one per SIZE COLUMN over every venue in it: the cheapest
-    // venue at that size is green, the most expensive is red, and the rest sit
-    // between by how far they are from the cheapest. Distance is on a log
-    // scale — costs in one column can span 1 to several hundred bps, and a
-    // linear scale would leave everything but the worst venue the same green.
-    const scale = new Map(d.sizes.map((s) => {
+    // the most expensive venue per size column — with `best`, the only two fills
+    const worst = new Map(d.sizes.map((s) => {
       const costs = rows.map((r) => r.cells.get(s)!.cost).filter((c): c is number => c != null);
-      if (costs.length < 2) return [s, null] as const;
-      const lo = Math.min(...costs), hi = Math.max(...costs);
-      return [s, (y: number): number => (hi > lo ? Math.log1p(y - lo) / Math.log1p(hi - lo) : 0)] as const;
+      return [s, costs.length > 1 ? Math.max(...costs) : null] as const;
     }));
     const byCost = (a: (typeof rows)[number], b: (typeof rows)[number]) =>
       (a.cells.get(size)?.cost ?? Infinity) - (b.cells.get(size)?.cost ?? Infinity) || a.v.label.localeCompare(b.v.label);
@@ -220,7 +214,7 @@ export function DashboardTab() {
       : [...new Set(live.map((r) => r.v.kindOf))]
         .sort((a, b) => KIND_ORDER.indexOf(a) - KIND_ORDER.indexOf(b))
         .map((kind) => ({ key: kind as string, label: `${KIND_LABEL[kind] ?? kind}s`, chain: null as string | null, rows: live.filter((r) => r.v.kindOf === kind).sort(byCost) }));
-    return { groups: groups.filter((g) => g.rows.length), best, scale };
+    return { groups: groups.filter((g) => g.rows.length), best, worst };
   }, [shown, sliderCells, venueWin, agg, selChains, d.sizes, size, groupBy, d.chainName]);
 
   if (!d.meta) {
@@ -391,7 +385,7 @@ export function DashboardTab() {
           <Select label="GROUP BY" value={groupBy} options={[{ value: 'chain', label: 'Chain' }, { value: 'type', label: 'Type' }]} onChange={(v) => setGroupBy(v as 'chain' | 'type')} />
           <MoreInfo label="About the venue overview">
             <div style={{ color: C.text }}>{product.label} · {selText} · {agg ? `${STAT_LABEL[stat].toLowerCase()} over ${venueWin ? `${venueWin.ticks} snapshots` : 'the span'}` : snapTick ? `snapshot ${fmtTick(snapTick.tickTs)} UTC` : 'no snapshot'}</div>
-            <div>Each cell is that venue's cost in bps at that size: the average of its buy and sell cost, gas included, and only when both sides fill the full size. The small figure under it is how far it is above the cheapest venue in that column; a dash means no value. Each size column is shaded on its own, across every venue in it: the cheapest venue at that size is green, the most expensive is red, and the rest sit between by how far they are from the cheapest. Hover a cell for the two sides, or for why it is blank.</div>
+            <div>Each cell is that venue's cost in bps at that size: the average of its buy and sell cost, gas included, and only when both sides fill the full size. The small figure under it is how far it is above the cheapest venue in that column; a dash means no value. In each size column the cheapest venue is green and the most expensive is red; the rest have no fill. Hover a cell for the two sides, or for why it is blank.</div>
             <div>The slider under the table moves through the span one snapshot at a time ({d.range ? 'the selected date range' : 'the last 24 hours'}). It also sets the snapshot Cost Against Size shows.</div>
             <div>Aggregate replaces the slider's moment with one figure per cell over the whole span: the median (needs the venue to have filled the size in at least half the snapshots), the best (lowest) or the worst (highest). The hover text says how many snapshots the venue filled that size in.</div>
             <div>Venues are grouped by chain or by type (AMM, propAMM, aggregator), cheapest first inside a group at the selected size. An aggregator row is what you get by sending the size to that router; hover its name for where the buy route went at the selected size. These are quotes, not fills.</div>
@@ -429,8 +423,9 @@ export function DashboardTab() {
                         const label = `${v.name} on ${d.chainName(v.chain)}, ${sizeLabel(s)}`;
                         const colBest = vtable.best.get(s);
                         const delta = cell.cost != null && colBest != null ? cell.cost - colBest : null;
-                        const red = cell.cost != null ? vtable.scale.get(s)?.(cell.cost) : undefined;
-                        const fill = red !== undefined ? `color-mix(in srgb, color-mix(in oklch, var(--red) ${Math.round(red * 100)}%, var(--green)) 22%, transparent)` : 'transparent';
+                        const colWorst = vtable.worst.get(s);
+                        // only the two ends are filled; a column whose venues all cost the same has no worst
+                        const fill = cell.cost == null || colBest == null ? 'transparent' : cell.cost === colBest ? 'var(--best-bg)' : cell.cost === colWorst ? 'var(--worst-bg)' : 'transparent';
                         const sides = `buy ${cell.buy == null ? '–' : fmtBps(cell.buy)} · sell ${cell.sell == null ? '–' : fmtBps(cell.sell)} bps${cell.gas != null ? ` · gas ${fmtBps(cell.gas)} bps (included)` : ''}`;
                         const lines = cell.cost == null
                           ? [cell.reason ?? 'no value', ...(cell.buy != null || cell.sell != null ? [sides] : [])]
