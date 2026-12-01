@@ -1,29 +1,33 @@
-# Render Blueprint (infra-as-code). Render reads this on "New → Blueprint" and
-# builds the existing multi-stage Dockerfile — one always-on web service that
-# serves the REST/WS API AND the built frontend (same origin), with a persistent
-# disk for the SQLite history. Mirrors the Railway setup (railway.json).
+# Render Blueprint: one web service built from the Dockerfile. The single Node
+# process runs the snapshot collector and serves the API and the built frontend.
+# The database is NOT on Render — DATABASE_URL points at Supabase.
 #
-# The two RPC vars are secrets (sync: false) — Render prompts for them on create;
-# they are NOT committed. DB_PATH=/data/mpamm.db and WEB_DIST are already baked
-# into the Dockerfile's ENV, so they don't need repeating here.
+# Supabase: use the SESSION POOLER connection string (host *.pooler.supabase.com,
+# port 5432). Render has no outbound IPv6, and Supabase's direct host
+# (db.<ref>.supabase.co) is IPv6-only.
+#
+# The plan must be a paid one: a free instance sleeps without traffic, which
+# stops the collector and leaves gaps in the snapshots.
 services:
   - type: web
-    name: mpamm
+    name: pairwatch
     runtime: docker
-    plan: starter            # always-on; the free tier spins down after 15m idle,
-                             # which would kill the WS indexer + poll loop.
     dockerfilePath: ./Dockerfile
+    branch: pairwatch
+    plan: starter
+    region: virginia # next to the Supabase project (us-east-1)
+    numInstances: 1 # the collector must run exactly once
     healthCheckPath: /api/health
+    autoDeploy: true
     envVars:
-      - key: DATA_SOURCE
-        value: live
-      - key: NODE_OPTIONS      # cap the JS heap well under the instance limit
-        value: --max-old-space-size=320
-      - key: RPC_HTTP_URL    # trusted Monad node (Multicall3 + getLogs)
+      # secrets: entered in the Render dashboard, never stored in the repo
+      - key: DATABASE_URL
         sync: false
-      - key: RPC_WS_URL
+      - key: ALCHEMY_API_KEY
         sync: false
-    disk:
-      name: mpamm-data       # SQLite history survives deploys/restarts
-      mountPath: /data
-      sizeGB: 1
+      - key: ZEROEX_API_KEY
+        sync: false
+      - key: JUPITER_API_KEY
+        sync: false
+      - key: RIALTO_API_KEY
+        sync: false
