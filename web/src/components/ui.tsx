@@ -1,5 +1,8 @@
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { TICK_INTERVAL_MS, tickFloor } from '@shared';
 import { C, SANS, cornerTL, cornerBR, pill } from '../theme';
+import { useDashboard } from '../store';
+import { fmtTick, TZ } from '../lib/format';
 
 /** Bordered panel with the design's purple corner brackets. */
 export function Panel({ children, style, both = true }: { children: ReactNode; style?: CSSProperties; both?: boolean }) {
@@ -261,3 +264,36 @@ export function SideTag({ side }: { side: string }) {
 }
 
 export const PAGE_PAD = 18;
+
+/**
+ * The strip that closes every section: when the numbers above were taken and
+ * how long until they change. A snapshot is collected at each quarter hour UTC
+ * and takes a minute or two to complete, so the count runs to the quarter hour
+ * and then says the snapshot is being collected; the store polls until it
+ * lands and every section reloads on its own. It keeps its own one-second
+ * clock so the page around it does not re-render every second.
+ */
+export function NextUpdate() {
+  const d = useDashboard();
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => {
+    const t = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, []);
+  const interval = d.meta?.tickIntervalMs ?? TICK_INTERVAL_MS;
+  const last = d.latest?.tick?.tickTs ?? null;
+  const due = Math.floor(now / interval) * interval; // the snapshot that should exist by now
+  const collecting = last != null && last < due && now - due < 5 * 60_000;
+  const left = Math.max(0, tickFloor(now) + interval - now);
+  const mm = String(Math.floor(left / 60_000)).padStart(2, '0'), ss = String(Math.floor((left % 60_000) / 1000)).padStart(2, '0');
+  return (
+    <div role="timer" aria-live="off" style={{ display: 'flex', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap', padding: '7px 12px', borderTop: `1px solid ${C.line2}`, fontSize: 10, color: C.text3 }}>
+      <span>{last != null ? `Latest snapshot ${fmtTick(last)} ${TZ}` : 'No snapshot yet'}</span>
+      <span>
+        {collecting
+          ? <>Collecting the next snapshot… <span style={{ color: C.text }}>updates automatically</span></>
+          : <>Next update in <span style={{ color: C.text, fontVariantNumeric: 'tabular-nums', fontWeight: 600 }}>{mm}:{ss}</span></>}
+      </span>
+    </div>
+  );
+}

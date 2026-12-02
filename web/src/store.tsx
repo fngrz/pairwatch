@@ -1,6 +1,6 @@
 import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
 import {
-  PRODUCTS, venueCells,
+  PRODUCTS, TICK_INTERVAL_MS, tickFloor, venueCells,
   type ChainId, type ChainRule, type MetaResponse, type Product, type SnapshotResponse, type VenueCell, type VenueMeta,
 } from '@shared';
 import { fetchLatest, fetchMeta, fetchSnapshot } from './lib/api';
@@ -23,6 +23,10 @@ const initialTheme = (): Theme => {
 };
 
 const REFRESH_MS = 60_000;
+/** while a snapshot is due but not stored yet: how often to look for it, and
+ *  for how long before going back to the slow poll (a missed tick). */
+const DUE_POLL_MS = 10_000;
+const SNAPSHOT_GRACE_MS = 6 * 60_000;
 /** the Arbitrum chains — always the first rows. */
 export const ARB_CHAINS: ChainId[] = ['arbitrum', 'robinhood'];
 
@@ -117,15 +121,28 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
         // keep the object identity while the tick is unchanged, so memoised
         // view-models are not recomputed every minute for nothing.
         setLatest((cur) => (cur?.tick?.tickTs === snap.tick?.tickTs && cur?.tick ? cur : snap));
+        lastTick = snap.tick?.tickTs ?? null;
         setError(null);
       } catch (e) {
         if (live) setError((e as Error).message);
       }
       if (live) setNow(Date.now());
     };
-    void load();
-    const t = setInterval(load, REFRESH_MS);
-    return () => { live = false; clearInterval(t); };
+    // poll once a minute, but land just after each quarter hour and then poll
+    // quickly until that snapshot is complete, so the page shows a new
+    // snapshot within seconds of it being stored — no reload needed.
+    let t: ReturnType<typeof setTimeout>;
+    let lastTick: number | null = null;
+    const loop = async () => {
+      await load();
+      if (!live) return;
+      const now = Date.now();
+      const due = tickFloor(now);
+      const waiting = lastTick != null && lastTick < due && now - due < SNAPSHOT_GRACE_MS;
+      t = setTimeout(loop, waiting ? DUE_POLL_MS : Math.min(REFRESH_MS, due + TICK_INTERVAL_MS - now + 5_000));
+    };
+    void loop();
+    return () => { live = false; clearTimeout(t); };
   }, []);
 
   const derived = useMemo(() => {

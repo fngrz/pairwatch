@@ -2,8 +2,11 @@ import { C, SANS, LOGO_PURPLE } from '../theme';
 import { useDashboard, STALE_AFTER_MS } from '../store';
 import { useViewport } from '../lib/viewport';
 import { fmtAge, fmtTick, TZ } from '../lib/format';
+import type { Tab } from '../App';
 
-export function TopBar() {
+const TABS: { id: Tab; label: string; href: string }[] = [{ id: 'dashboard', label: 'Dashboard', href: '#' }, { id: 'methodology', label: 'Methodology', href: '#methodology' }];
+
+export function TopBar({ tab }: { tab: Tab }) {
   const d = useDashboard();
   const { mobile } = useViewport();
   const tick = d.latest?.tick;
@@ -25,6 +28,16 @@ export function TopBar() {
         {d.meta?.source === 'sim' && <span title="simulated data — every number on this page is fabricated"
           style={{ fontSize: 8.5, color: C.amber, border: `1px solid ${C.amber}`, borderRadius: 3, padding: '2px 6px', letterSpacing: '.08em' }}>SIM</span>}
       </div>
+
+      <nav aria-label="Pages" style={{ display: 'flex', alignSelf: 'stretch', gap: 2 }}>
+        {TABS.map((t) => (
+          <a key={t.id} href={t.href} aria-current={tab === t.id ? 'page' : undefined} style={{
+            display: 'flex', alignItems: 'center', padding: '0 10px', fontFamily: SANS, fontSize: 12, textDecoration: 'none',
+            color: tab === t.id ? C.text : C.text3, fontWeight: tab === t.id ? 600 : 400,
+            borderBottom: `2px solid ${tab === t.id ? LOGO_PURPLE : 'transparent'}`, marginBottom: -1,
+          }}>{t.label}</a>
+        ))}
+      </nav>
 
       <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: mobile ? 10 : 15, fontSize: 10, color: C.dim2 }}>
         <span style={{ display: 'flex', alignItems: 'center', gap: 6, whiteSpace: 'nowrap' }}

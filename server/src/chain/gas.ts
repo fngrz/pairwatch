@@ -10,11 +10,12 @@ import { TOKENS, type ChainId } from '@shared';
  *              + (l1FeeWei + operatorFee(gas)) × nativeUsd
  *
  * `weiPerGas` is what the block's users ACTUALLY PAID per gas — the median
- * effective gas price of its transactions (base fee + the tip each one paid),
- * not the base fee alone, which leaves out the tip a swap needs to be included
- * on Base and is zero on BNB Chain. Nitro chains (Arbitrum One, Robinhood
- * Chain) do not charge tips: everyone pays the base fee, so it IS the
- * effective price there.
+ * `effectiveGasPrice` of its transaction RECEIPTS, i.e. what each chain itself
+ * says it charged (base fee + whatever tip it collected). It is read the same
+ * way on every chain: nothing here assumes which chains charge a priority fee
+ * (a chain that turns a priority auction on is picked up with no change), and
+ * the base fee alone is only the fallback for a block with no paying
+ * transaction or a node that will not serve receipts.
  *
  * `execGas` is the gas the swap burned when it was actually EXECUTED in the
  * tick's simulation (chain/swap-sim.ts). When a leg could not be simulated it
@@ -32,9 +33,9 @@ import { TOKENS, type ChainId } from '@shared';
 export interface GasPricing {
   /** L2 execution price at the pinned block, wei per gas. */
   weiPerGas: bigint;
-  /** where `weiPerGas` came from: the block's median effective gas price, its
-   *  base fee (Nitro, or a block with no user transaction), or the node's own
-   *  gas price (no base fee and no transaction to read). */
+  /** where `weiPerGas` came from: the median effective gas price of the
+   *  block's receipts, its base fee (no paying transaction, or receipts not
+   *  served), or the node's own gas price (neither). */
   priceMethod: 'block_median' | 'base_fee' | 'node_gas_price';
   /** intrinsic gas of the swap transaction's calldata (16 / 4 gas per
    *  non-zero / zero byte of a representative single-hop swap). */
@@ -82,35 +83,21 @@ function representativeSwapCalldata(chain: ChainId): `0x${string}` {
   });
 }
 
-/** true when the chain's gas price is read from the block's transactions (so
- *  the tick must fetch the block WITH them). Nitro charges the base fee only. */
-export const pricedFromBlockTxs = (chain: ChainId): boolean => !NITRO.has(chain);
-
-/** the block fields the gas price is derived from (a viem block with transactions). */
-export interface GasBlock {
-  baseFeePerGas?: bigint | null;
-  transactions?: readonly unknown[];
-}
+/** one transaction receipt, as far as the gas price needs it (JSON-RPC hex). */
+export interface GasReceipt { effectiveGasPrice?: string | null; gasUsed?: string | null }
 
 /**
- * The median effective gas price of a block's transactions: for each one,
- * what it paid per gas — min(maxFee, baseFee + tip) for a fee-market
- * transaction, its gas price for a legacy one. System transactions (an OP
- * deposit, a zero-price validator transaction on BNB Chain) pay nothing and are
- * left out. null when the block has no paying transaction.
+ * The median effective gas price over a block's receipts. Entries that paid
+ * nothing or used no gas are system transactions (an OP deposit, a Nitro
+ * internal transaction, a zero-price validator transaction on BNB Chain) and
+ * are left out. null when the block has no paying transaction.
  */
-export function medianEffectiveGasPrice(block: GasBlock): bigint | null {
-  const base = block.baseFeePerGas ?? 0n;
+export function medianEffectiveGasPrice(receipts: readonly GasReceipt[]): bigint | null {
   const paid: bigint[] = [];
-  for (const t of block.transactions ?? []) {
-    if (typeof t !== 'object' || t === null) continue; // hashes only: nothing to read
-    const tx = t as { gasPrice?: bigint | null; maxFeePerGas?: bigint | null; maxPriorityFeePerGas?: bigint | null };
-    let price: bigint | null = null;
-    if (tx.maxFeePerGas != null && tx.maxPriorityFeePerGas != null) {
-      const want = base + tx.maxPriorityFeePerGas;
-      price = want < tx.maxFeePerGas ? want : tx.maxFeePerGas;
-    } else if (tx.gasPrice != null) price = tx.gasPrice;
-    if (price != null && price > 0n) paid.push(price);
+  for (const r of receipts) {
+    if (!r?.effectiveGasPrice || !r.gasUsed) continue;
+    const price = BigInt(r.effectiveGasPrice);
+    if (price > 0n && BigInt(r.gasUsed) > 0n) paid.push(price);
   }
   if (!paid.length) return null;
   paid.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
@@ -128,15 +115,15 @@ function signedEnvelope(chainId: number, data: `0x${string}`, weiPerGas: bigint)
   );
 }
 
-/** `client` must already be pinned to the tick's block; `block` is that block
- *  (with its transactions where `pricedFromBlockTxs`). */
-export async function readGasPricing(client: PublicClient, chain: ChainId, block: GasBlock | null | undefined, nativeUsd: number): Promise<GasPricing> {
-  const baseFee = block?.baseFeePerGas ?? null;
-  const median = pricedFromBlockTxs(chain) && block ? medianEffectiveGasPrice(block) : null;
+/** `client` must already be pinned to the tick's block, `blockNumber`. */
+export async function readGasPricing(client: PublicClient, chain: ChainId, blockNumber: bigint, baseFeePerGas: bigint | null | undefined, nativeUsd: number): Promise<GasPricing> {
+  const receipts = await (client.request as (a: { method: string; params: unknown[] }) => Promise<unknown>)({ method: 'eth_getBlockReceipts', params: [`0x${blockNumber.toString(16)}`] })
+    .then((r) => (Array.isArray(r) ? r as GasReceipt[] : null)).catch(() => null);
+  const median = receipts ? medianEffectiveGasPrice(receipts) : null;
   let weiPerGas: bigint;
   let priceMethod: GasPricing['priceMethod'];
   if (median != null) { weiPerGas = median; priceMethod = 'block_median'; }
-  else if (baseFee != null && baseFee > 0n) { weiPerGas = baseFee; priceMethod = 'base_fee'; }
+  else if (baseFeePerGas != null && baseFeePerGas > 0n) { weiPerGas = baseFeePerGas; priceMethod = 'base_fee'; }
   // BNB Chain reports a base fee of ZERO (its fee is all priority price), which
   // would price every swap as free — the node's gas price is the last resort.
   else { weiPerGas = await client.getGasPrice(); priceMethod = 'node_gas_price'; }

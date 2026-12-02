@@ -11,7 +11,7 @@ import { UsdPricer } from '../pricer.js';
 import { NoteBuffer, scrubNote } from '../notes.js';
 import { simDivergenceBps, toSnapshotRows } from '../collector/rows.js';
 import { simulateSwaps, type SwapSimResult } from '../chain/swap-sim.js';
-import { pricedFromBlockTxs, readGasPricing, type GasPricing } from '../chain/gas.js';
+import { readGasPricing, type GasPricing } from '../chain/gas.js';
 import { readSolanaSwapFee } from '../chain/solana-fee.js';
 import { annotateCex } from '../util.js';
 import { ADAPTERS, REFERENCES, venueMeta, validateRegistry } from '../venues/registry.js';
@@ -510,8 +510,7 @@ export class LiveDataSource extends BaseSource {
     try {
       if (evm) {
         blockNumber = await within(evm.client.getBlockNumber({ cacheTime: 0 }), HEAD_READ_LIMIT_MS, 'head block read');
-        // with its transactions where the gas price is their median effective price
-        const block = await within(evm.client.getBlock({ blockNumber, includeTransactions: pricedFromBlockTxs(id) }), HEAD_READ_LIMIT_MS, 'block read').catch(() => null);
+        const block = await within(evm.client.getBlock({ blockNumber }), HEAD_READ_LIMIT_MS, 'block read').catch(() => null);
         blockTs = block ? Number(block.timestamp) * 1000 : null;
         // the reference AT this block's timestamp (live when the block has none)
         refTs = blockTs ?? Date.now();
@@ -519,7 +518,8 @@ export class LiveDataSource extends BaseSource {
         const pricer = ref.pricer;
         // gas is priced at the SAME pinned block as the quotes it is added to
         const nativeUsd = CHAINS[id].nativeSymbol === 'ETH' ? pricer.usdPerToken('WETH') : pricer.usdPerToken(`W${CHAINS[id].nativeSymbol}`);
-        gas = await within(readGasPricing(pinClient(evm.client, blockNumber), id, block, nativeUsd), HEAD_READ_LIMIT_MS, 'gas price read').catch(() => undefined);
+        gas = await within(readGasPricing(pinClient(evm.client, blockNumber), id, blockNumber, block?.baseFeePerGas, nativeUsd), HEAD_READ_LIMIT_MS, 'gas price read').catch(() => undefined);
+        if (gas && gas.priceMethod !== 'block_median') this.noteOnce('venue.api.degraded', `[${id}] block receipts unreadable or empty — gas is priced at the ${gas.priceMethod === 'base_fee' ? 'base fee, without tips' : "node's gas price"}`);
         if (gas?.l1Error) this.noteOnce('venue.api.degraded', `[${id}] L1 data fee unreadable (${scrubNote(gas.l1Error)}) — gas is priced without it`);
       } else {
         // Solana: what recent swaps actually paid to be sent — signature fee,

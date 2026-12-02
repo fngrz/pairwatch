@@ -5,7 +5,7 @@ import {
 } from '@shared';
 import { useDashboard, ARB_CHAINS, type DateRange } from '../store';
 import { C, KIND_LABEL, chainColor } from '../theme';
-import { Panel, SectionHead, MoreInfo, ChainLogo, MultiSelect, Select, PAGE_PAD } from '../components/ui';
+import { Panel, SectionHead, MoreInfo, ChainLogo, MultiSelect, Select, PAGE_PAD, NextUpdate } from '../components/ui';
 import { LineChart, type ChartSeries } from '../components/LineChart';
 import { fetchHistory, fetchMatrix, fetchTicks, fetchVenueMatrix } from '../lib/api';
 import { fmtBps, fmtHm, fmtTick, localMs, sizeLabel, TZ } from '../lib/format';
@@ -436,40 +436,10 @@ export function DashboardTab() {
             </tbody>
           </table>
         </div>
+        <NextUpdate />
       </Panel>
 
-      {/* ── 2. cost through time, per venue ── */}
-      <Panel>
-        <SectionHead title="Cost Through Time" right={
-          <MoreInfo label="About cost through time">
-            <div>{d.range ? 'Covers the selected date range.' : 'Covers the last 24 hours.'} The marker is the snapshot the Venue Overview's slider is on.</div>
-            <div>One line per venue at {sizeLabel(size)}, one point per snapshot: the venue's cost (average of buy and sell, gas included).</div>
-            <div>Solid = AMM, dashed = propAMM, dotted = aggregator.</div>
-            <div>A gap means the venue did not fill {sizeLabel(size)} at that snapshot.</div>
-          </MoreInfo>} />
-        <div style={{ padding: '12px 0 6px' }}>
-          <LineChart series={timeSeries} xScale="time" focus height={460}
-            markX={!agg && stopTs !== lastStop ? stopTs : null}
-            xTicks={histTo != null && histFrom != null ? agoTicks(histFrom, histTo) : undefined}
-            xFmt={xLabel} xTitle={() => tipHead(size)} xSub={(x) => `${!d.range ? `${agoLabel((histTo ?? x) - x, longAxis)} · ` : ''}snapshot ${fmtTick(x)} ${TZ}`}
-            empty={histErr ? `history unavailable — ${histErr}` : !hist ? 'loading…' : shown.length ? 'no selected venue fills this size in the range' : 'no venue selected'} />
-        </div>
-      </Panel>
-
-      {/* ── 3. cost against size, per venue ── */}
-      <Panel>
-        <SectionHead title="Cost Against Size" right={
-          <MoreInfo label="About cost against size">
-            <div>One line per venue at the snapshot being shown{snapTick ? ` (${fmtTick(snapTick.tickTs)} ${TZ})` : ''}. The size axis is logarithmic.</div>
-            <div>A line stops where the venue no longer fills the full size — the gap is real, not interpolated.</div>
-          </MoreInfo>} />
-        <div style={{ padding: '12px 0 6px' }}>
-          <LineChart series={sizeSeries} xScale="log" xTicks={d.sizes} focus height={460} xFmt={sizeLabel} xTitle={(x) => tipHead(x)}
-            empty={shown.length ? 'no selected venue fills any size at this snapshot' : 'no venue selected'} />
-        </div>
-      </Panel>
-
-      {/* ── 4. venue × size, grouped by chain, plain ── */}
+      {/* ── 2. venue × size, grouped by chain, plain ── */}
       <Panel>
         <SectionHead title="Venue Overview" right={
           <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -573,6 +543,40 @@ export function DashboardTab() {
             {(['median', 'best', 'worst'] as const).map((k) => <option key={k} value={k}>{STAT_LABEL[k]}</option>)}
           </select>
         </div>
+        <NextUpdate />
+      </Panel>
+
+      {/* ── 3. cost through time, per venue ── */}
+      <Panel>
+        <SectionHead title="Cost Through Time" right={
+          <MoreInfo label="About cost through time">
+            <div>{d.range ? 'Covers the selected date range.' : 'Covers the last 24 hours.'} The marker is the snapshot the Venue Overview's slider is on.</div>
+            <div>One line per venue at {sizeLabel(size)}, one point per snapshot: the venue's cost (average of buy and sell, gas included).</div>
+            <div>Solid = AMM, dashed = propAMM, dotted = aggregator.</div>
+            <div>A gap means the venue did not fill {sizeLabel(size)} at that snapshot.</div>
+          </MoreInfo>} />
+        <div style={{ padding: '12px 0 6px' }}>
+          <LineChart series={timeSeries} xScale="time" focus height={460}
+            markX={!agg && stopTs !== lastStop ? stopTs : null}
+            xTicks={histTo != null && histFrom != null ? agoTicks(histFrom, histTo) : undefined}
+            xFmt={xLabel} xTitle={() => tipHead(size)} xSub={(x) => `${!d.range ? `${agoLabel((histTo ?? x) - x, longAxis)} · ` : ''}snapshot ${fmtTick(x)} ${TZ}`}
+            empty={histErr ? `history unavailable — ${histErr}` : !hist ? 'loading…' : shown.length ? 'no selected venue fills this size in the range' : 'no venue selected'} />
+        </div>
+        <NextUpdate />
+      </Panel>
+
+      {/* ── 4. cost against size, per venue ── */}
+      <Panel>
+        <SectionHead title="Cost Against Size" right={
+          <MoreInfo label="About cost against size">
+            <div>One line per venue at the snapshot being shown{snapTick ? ` (${fmtTick(snapTick.tickTs)} ${TZ})` : ''}. The size axis is logarithmic.</div>
+            <div>A line stops where the venue no longer fills the full size — the gap is real, not interpolated.</div>
+          </MoreInfo>} />
+        <div style={{ padding: '12px 0 6px' }}>
+          <LineChart series={sizeSeries} xScale="log" xTicks={d.sizes} focus height={460} xFmt={sizeLabel} xTitle={(x) => tipHead(x)}
+            empty={shown.length ? 'no selected venue fills any size at this snapshot' : 'no venue selected'} />
+        </div>
+        <NextUpdate />
       </Panel>
 
       {tip && (

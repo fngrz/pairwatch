@@ -3,21 +3,17 @@ import { swapFeesInBlock, median } from '../chain/solana-fee.js';
 import { gasUsdOf, medianEffectiveGasPrice, TX_INTRINSIC_GAS, type GasPricing } from '../chain/gas.js';
 
 describe('medianEffectiveGasPrice', () => {
-  it('a fee-market transaction pays base fee + tip, capped at its max fee', () => {
-    const block = { baseFeePerGas: 100n, transactions: [
-      { maxFeePerGas: 500n, maxPriorityFeePerGas: 10n },  // 110
-      { maxFeePerGas: 105n, maxPriorityFeePerGas: 50n },  // capped: 105
-      { maxFeePerGas: 900n, maxPriorityFeePerGas: 300n }, // 400
-    ] };
-    expect(medianEffectiveGasPrice(block)).toBe(110n);
+  const r = (price: number, gasUsed = 21_000) => ({ effectiveGasPrice: `0x${price.toString(16)}`, gasUsed: `0x${gasUsed.toString(16)}` });
+  it('is the median of what the receipts say each transaction paid per gas', () => {
+    expect(medianEffectiveGasPrice([r(110), r(105), r(400)])).toBe(110n);
+    expect(medianEffectiveGasPrice([r(1_000), r(3_000)])).toBe(2_000n);
   });
-  it('a legacy transaction pays its gas price; system transactions that pay nothing are left out', () => {
-    const block = { baseFeePerGas: 0n, transactions: [{ gasPrice: 0n }, { gasPrice: 1_000n }, { gasPrice: 3_000n }] };
-    expect(medianEffectiveGasPrice(block)).toBe(2_000n);
+  it('leaves out system transactions: nothing paid, or no gas used', () => {
+    expect(medianEffectiveGasPrice([r(0), r(500, 0), r(1_000), r(3_000)])).toBe(2_000n);
   });
-  it('no paying transaction (or hashes only) gives null — the caller falls back to the base fee', () => {
-    expect(medianEffectiveGasPrice({ baseFeePerGas: 7n, transactions: [] })).toBeNull();
-    expect(medianEffectiveGasPrice({ baseFeePerGas: 7n, transactions: ['0xabc'] })).toBeNull();
+  it('no paying transaction gives null — the caller falls back to the base fee', () => {
+    expect(medianEffectiveGasPrice([])).toBeNull();
+    expect(medianEffectiveGasPrice([r(0), {}])).toBeNull();
   });
 });
 
