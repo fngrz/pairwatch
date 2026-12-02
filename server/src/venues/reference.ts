@@ -28,10 +28,13 @@ const RECORD_HORIZON_MS = 15 * 60_000;
 const okxInst = (binanceSymbol: string): string => `${binanceSymbol.slice(0, -4)}-USDT`;
 /** Kraken product per base asset (USD books, like Coinbase). */
 const KRAKEN_PRODUCT: Record<string, string> = { ETH: 'ETH/USD', BTC: 'BTC/USD', BNB: 'BNB/USD', SOL: 'SOL/USD' };
+/** OKX `<STABLE>-USDT` book that converts a USDT price into a stable's terms.
+ *  OKX lists USDG itself, so its path needs no "USDG ≈ USDC" assumption. */
+const OKX_QUOTE_USDT: Record<string, string> = { USDC: 'USDC-USDT', USDG: 'USDG-USDT' };
 /** Kraken `<STABLE>/USD` book that converts a USD price into a stable's terms.
- *  Unlike Coinbase, Kraken trades USDC against USD as a real market, so it is
- *  used. Absent (USDG) = treated as USD, the same assumption as elsewhere. */
-const KRAKEN_QUOTE_USD: Record<string, string> = { USDT: 'USDT/USD', USDC: 'USDC/USD' };
+ *  Unlike Coinbase, Kraken trades USDC — and USDG — against USD as real
+ *  markets, so both are used (probed 2026-12-02). */
+const KRAKEN_QUOTE_USD: Record<string, string> = { USDT: 'USDT/USD', USDC: 'USDC/USD', USDG: 'USDG/USD' };
 
 interface RefSample { pair: Map<string, RefMids>; usd: Map<string, RefMids> }
 
@@ -50,8 +53,9 @@ interface RefSample { pair: Map<string, RefMids>; usd: Map<string, RefMids> }
  * basis is Binance's WBTCBTC on both paths.
  *
  * OKX path: the Binance construction on OKX's own USDT books and its own
- * USDC-USDT cross. Kraken path: the Coinbase construction on Kraken's USD
- * books, ÷ its own USDT/USD or USDC/USD book. Neither lists a WBTC/BTC book
+ * USDC-USDT / USDG-USDT cross. Kraken path: the Coinbase construction on
+ * Kraken's USD books, ÷ its own USDT/USD, USDC/USD or USDG/USD book. Those two
+ * price USDG from a real market; Binance and Coinbase list none and assume it. Neither lists a WBTC/BTC book
  * worth reading, so the wrap basis is Binance's on every path.
  *
  * Binance path (also the taker-walk benchmark, VIP9, for every tracked base
@@ -87,7 +91,10 @@ export function createReferenceRegistry(): ReferenceRegistry {
     ...Object.keys(ASSETS).map((k) => COINBASE_PRODUCT[k]).filter((s): s is string => !!s),
     ...PAIRS.map((p) => COINBASE_QUOTE_USD[p.quote]).filter((s): s is string => !!s),
   ])]);
-  const okx = new BboFeed(OKX, [...baseSymbols, ...crossSymbols].map(okxInst));
+  const okx = new BboFeed(OKX, [...new Set([
+    ...baseSymbols.map(okxInst),
+    ...PAIRS.map((p) => OKX_QUOTE_USDT[p.quote]).filter((s): s is string => !!s),
+  ])]);
   const kraken = new BboFeed(KRAKEN, [...new Set([
     ...Object.keys(ASSETS).map((k) => KRAKEN_PRODUCT[k]).filter((s): s is string => !!s),
     ...PAIRS.map((p) => KRAKEN_QUOTE_USD[p.quote]).filter((s): s is string => !!s),
@@ -149,8 +156,8 @@ export function createReferenceRegistry(): ReferenceRegistry {
   const okxPairMid = (pair: Pair): number => {
     const mid = okxUsdt(pair.base);
     if (mid <= 0) return 0;
-    const cross = TOKENS[pair.quote]?.usdtCross;
-    const q = cross ? okx.mid(okxInst(cross)) : 1;
+    const cross = OKX_QUOTE_USDT[pair.quote];
+    const q = cross ? okx.mid(cross) : 1; // no cross = a USDT pair
     return q > 0 ? (mid * wrapFactor(pair)) / q : 0;
   };
   /** Kraken's base-asset USD mid and pair-terms mid, live (0 = unavailable). */

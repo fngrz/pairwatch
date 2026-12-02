@@ -14,7 +14,7 @@ export function basisNotesFor(markets: string[], refName = 'Binance'): string[] 
     const [baseSym, quoteSym] = p.symbol.split('/');
     if (wrapSym) notes.push(`${m} trades a wrapped asset — the ${refName} reference is adjusted by the ${wrapSym} mid (wrapped/native basis).`);
     else if (p.wrapBasisOverride === '') notes.push(`${m} trades ${baseSym}, a wrapped asset with NO CEX basis market — the reference assumes parity with native ${p.base} (1:1 mint/redeemable, typically sub-bp).`);
-    if (quoteSym === 'USDG') notes.push(`${m} is quoted in USDG, which has no USDG/USDT market — the reference uses the USDC/USDT cross and assumes USDG ≈ USDC (both 1:1-redeemable USD stables).`);
+    if (quoteSym === 'USDG') notes.push(`${m} is quoted in USDG. OKX and Kraken list USDG, so their part of the reference uses the real USDG price; Binance and Coinbase list none, and theirs assumes USDG ≈ USDC or USD (1:1-redeemable USD stables).`);
   }
   const crossSym = markets.map((m) => TOKENS[pairOf(m)?.quote ?? '']?.usdtCross).find(Boolean);
   if (crossSym) notes.push(`Pairs are quoted in a USD stable but the ${refName} book is USDT — the reference is converted by the live ${crossSym} mid (the basis is real, ~±10bps), not a $1 peg.`);
