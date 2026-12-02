@@ -290,7 +290,9 @@ export function NextUpdate() {
     <div role="timer" aria-live="off" style={{ display: 'flex', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap', padding: '7px 12px', borderTop: `1px solid ${C.line2}`, fontSize: 10, color: C.text3 }}>
       <span>{last != null ? `Latest snapshot ${fmtTick(last)} ${TZ}` : 'No snapshot yet'}</span>
       <span>
-        {collecting
+        {d.error
+          ? <span style={{ color: C.red }}>Cannot reach the server; retrying</span>
+          : collecting
           ? <>Collecting the next snapshot… <span style={{ color: C.text }}>updates automatically</span></>
           : <>Next update in <span style={{ color: C.text, fontVariantNumeric: 'tabular-nums', fontWeight: 600 }}>{mm}:{ss}</span></>}
       </span>
