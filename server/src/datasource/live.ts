@@ -2,7 +2,7 @@ import { BaseSource, type TickCapture } from './index.js';
 import {
   MARKETS, SIZES_USD, ASSETS, CHAINS, SIM_DIVERGENCE_BPS, pairsOnChain,
   type ChainId, type DataSourceMode, type MarketState, type QuoteSnapshot, type QuoteRow, type ChainStatus,
-  type SnapshotQuote, type TickChain, type RefDetail,
+  REF_SOURCES, REF_SOURCE_NAME, type RefSource, type SnapshotQuote, type TickChain, type RefDetail,
 } from '@shared';
 import { config } from '../config.js';
 import { allChains, pinClient, type ChainContext } from '../chain/rpc.js';
@@ -11,7 +11,8 @@ import { UsdPricer } from '../pricer.js';
 import { NoteBuffer, scrubNote } from '../notes.js';
 import { simDivergenceBps, toSnapshotRows } from '../collector/rows.js';
 import { simulateSwaps, type SwapSimResult } from '../chain/swap-sim.js';
-import { readGasPricing, type GasPricing } from '../chain/gas.js';
+import { pricedFromBlockTxs, readGasPricing, type GasPricing } from '../chain/gas.js';
+import { readSolanaSwapFee } from '../chain/solana-fee.js';
 import { annotateCex } from '../util.js';
 import { ADAPTERS, REFERENCES, venueMeta, validateRegistry } from '../venues/registry.js';
 import type { AdapterContext, QuoteMiss, SwapIntent, VenueAdapter } from '../venues/adapter.js';
@@ -397,8 +398,8 @@ export class LiveDataSource extends BaseSource {
    *  - each chain's head: the block number read at the start is pinned onto
    *    the client the chain's adapters get (pinClient), so all their
    *    multicalls and eth_calls read that one block;
-   *  - the CEX reference AT THAT BLOCK'S TIMESTAMP: the composite (Binance +
-   *    Coinbase) is looked up in the per-second record at the block's own
+   *  - the CEX reference AT THAT BLOCK'S TIMESTAMP: the composite (Binance,
+   *    Coinbase, OKX, Kraken) is looked up in the per-second record at the block's own
    *    time, frozen, and handed to the chain's adapters as their pricer. The
    *    question each row answers is "how far was the on-chain price from the
    *    reference at the same moment" — so the reference is per chain, not per
@@ -463,16 +464,17 @@ export class LiveDataSource extends BaseSource {
     }
     for (const [m, r] of worst) {
       const was = this.refDegraded.get(m);
+      const names = (ks: readonly RefSource[]): string => ks.map((k) => REF_SOURCE_NAME[k]).join(', ');
+      const live = REF_SOURCES.filter((k) => r.sources[k] != null);
       if (r.status === 'ok') {
-        if (was) { this.refDegraded.delete(m); this.note('reference.recovered', `${m}: Binance and Coinbase both live and in agreement again`); }
+        if (was) { this.refDegraded.delete(m); this.note('reference.recovered', `${m}: the reference sources agree again (${names(live)})`); }
         continue;
       }
       if (was === r.status) continue;
       this.refDegraded.set(m, r.status);
-      const div = r.binance && r.coinbase ? (Math.abs(r.binance - r.coinbase) / ((r.binance + r.coinbase) / 2)) * 1e4 : 0;
       this.note('reference.degraded', r.status === 'single'
-        ? `${m}: reference is ${r.binance ? 'Binance' : 'Coinbase'} only — ${r.binance ? 'Coinbase' : 'Binance'} has no mid`
-        : `${m}: Binance and Coinbase disagree by ${div.toFixed(1)} bps (limit ${config.refDivergenceBps}) — Binance used`);
+        ? `${m}: reference is ${names(live)} only — no other source has a mid`
+        : `${m}: ${names(r.outliers ?? [])} more than ${config.refDivergenceBps} bps from the other sources — left out of the reference`);
     }
   }
 
@@ -508,7 +510,8 @@ export class LiveDataSource extends BaseSource {
     try {
       if (evm) {
         blockNumber = await within(evm.client.getBlockNumber({ cacheTime: 0 }), HEAD_READ_LIMIT_MS, 'head block read');
-        const block = await within(evm.client.getBlock({ blockNumber }), HEAD_READ_LIMIT_MS, 'block read').catch(() => null);
+        // with its transactions where the gas price is their median effective price
+        const block = await within(evm.client.getBlock({ blockNumber, includeTransactions: pricedFromBlockTxs(id) }), HEAD_READ_LIMIT_MS, 'block read').catch(() => null);
         blockTs = block ? Number(block.timestamp) * 1000 : null;
         // the reference AT this block's timestamp (live when the block has none)
         refTs = blockTs ?? Date.now();
@@ -516,17 +519,19 @@ export class LiveDataSource extends BaseSource {
         const pricer = ref.pricer;
         // gas is priced at the SAME pinned block as the quotes it is added to
         const nativeUsd = CHAINS[id].nativeSymbol === 'ETH' ? pricer.usdPerToken('WETH') : pricer.usdPerToken(`W${CHAINS[id].nativeSymbol}`);
-        gas = await within(readGasPricing(pinClient(evm.client, blockNumber), id, block?.baseFeePerGas, nativeUsd), HEAD_READ_LIMIT_MS, 'gas price read').catch(() => undefined);
+        gas = await within(readGasPricing(pinClient(evm.client, blockNumber), id, block, nativeUsd), HEAD_READ_LIMIT_MS, 'gas price read').catch(() => undefined);
         if (gas?.l1Error) this.noteOnce('venue.api.degraded', `[${id}] L1 data fee unreadable (${scrubNote(gas.l1Error)}) — gas is priced without it`);
       } else {
-        // Solana: the protocol's flat signature fee (5,000 lamports). Priority
-        // fees are market-set and NOT included.
+        // Solana: what recent swaps actually paid to be sent — signature fee,
+        // priority fee and Jito tip (chain/solana-fee.ts) — one figure per tick.
         const slot = await within(sol!.getSlot(), HEAD_READ_LIMIT_MS, 'slot read');
         blockNumber = BigInt(slot);
         blockTs = await within(sol!.conn().getBlockTime(slot), HEAD_READ_LIMIT_MS, 'slot time read').then((t) => (t ? t * 1000 : null)).catch(() => null);
         refTs = blockTs ?? Date.now();
         ref = this.freezeReference(refTs);
-        flatGasUsd = 5000e-9 * ref.pricer.usdPerToken('WSOL');
+        const fee = await readSolanaSwapFee(sol!.conn().rpcEndpoint, slot);
+        if (fee.method === 'signature_fee') this.noteOnce('venue.api.degraded', `[${id}] recent swap fees unreadable — Solana rows carry the bare signature fee, without priority fee or tip`);
+        flatGasUsd = fee.lamports * 1e-9 * ref.pricer.usdPerToken('WSOL');
       }
     } catch (e) {
       return allFailed('rpc_down', `RPC down at this tick (${briefError(e)})`);

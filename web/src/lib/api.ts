@@ -16,9 +16,9 @@ export const fetchTicks = (from: number, to: number) => get<TickInfo[]>(`/api/ti
 export const fetchHistory = (market: string, size: number, from: number, to: number) =>
   get<HistoryResponse>(`/api/history?market=${encodeURIComponent(market)}&size=${size}&from=${from}&to=${to}`);
 /** the chain cost matrix as the median over a span of snapshots (epoch ms). */
-export const fetchMatrix = (market: string, from: number, to: number, venues: string[], chains: string[]) =>
+export const fetchMatrix = (market: string, from: number, to: number, venues: string[], chains: string[], rule: 'per-side' | 'one-venue' = 'per-side') =>
   // '-' matches no id: an empty selection must not read as "no filter"
-  get<MatrixResponse>(`/api/matrix?market=${encodeURIComponent(market)}&from=${from}&to=${to}&venues=${encodeURIComponent(venues.join(',') || '-')}&chains=${encodeURIComponent(chains.join(',') || '-')}`);
+  get<MatrixResponse>(`/api/matrix?market=${encodeURIComponent(market)}&from=${from}&to=${to}&venues=${encodeURIComponent(venues.join(',') || '-')}&chains=${encodeURIComponent(chains.join(',') || '-')}&rule=${rule}`);
 /** per-venue median / best / worst cost over the same span. */
 export const fetchVenueMatrix = (market: string, from: number, to: number, stat: 'median' | 'best' | 'worst') =>
   get<VenueMatrixResponse>(`/api/venue-matrix?market=${encodeURIComponent(market)}&from=${from}&to=${to}&stat=${stat}`);

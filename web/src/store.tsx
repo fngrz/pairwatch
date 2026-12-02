@@ -1,7 +1,7 @@
 import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
 import {
   PRODUCTS, venueCells,
-  type ChainId, type MetaResponse, type Product, type SnapshotResponse, type VenueCell, type VenueMeta,
+  type ChainId, type ChainRule, type MetaResponse, type Product, type SnapshotResponse, type VenueCell, type VenueMeta,
 } from '@shared';
 import { fetchLatest, fetchMeta, fetchSnapshot } from './lib/api';
 import type { Theme } from './theme';
@@ -41,6 +41,11 @@ interface UiState {
   venueOff: Record<string, boolean>;
   /** chains switched OFF everywhere on the page (missing = on). */
   chainOff: Record<string, boolean>;
+  /** how a chain's cost is taken from its venues (Chain Overview). */
+  chainRule: ChainRule;
+  /** the unit every cost is shown in: one trade (the mean of buy and sell),
+   *  or the round trip (their sum — twice the per-trade figure). */
+  unit: 'trade' | 'round';
 }
 
 interface Dashboard extends UiState {
@@ -83,7 +88,7 @@ export const useDashboard = (): Dashboard => {
 };
 
 export function DashboardProvider({ children }: { children: ReactNode }) {
-  const [ui, setUi] = useState<UiState>({ theme: initialTheme(), product: 'ETH', size: 10000, range: null, venueOff: {}, chainOff: {} });
+  const [ui, setUi] = useState<UiState>({ theme: initialTheme(), product: 'ETH', size: 10000, range: null, venueOff: {}, chainOff: {}, chainRule: 'per-side', unit: 'trade' });
   const [meta, setMeta] = useState<MetaResponse | null>(null);
   const [latest, setLatest] = useState<SnapshotResponse | null>(null);
   const [error, setError] = useState<string | null>(null);

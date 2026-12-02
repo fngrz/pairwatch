@@ -63,8 +63,13 @@ export const config = {
   // Coinbase Exchange — the second reference source (public market data).
   coinbaseRest: env.COINBASE_REST_URL ?? 'https://api.exchange.coinbase.com',
   coinbaseWs: env.COINBASE_WS_URL ?? 'wss://ws-feed.exchange.coinbase.com',
-  /** how far apart (bps) the two reference sources may be before the
-   *  composite stops averaging them and falls back to Binance. */
+  // OKX and Kraken — the third and fourth reference sources (public market data).
+  okxRest: env.OKX_REST_URL ?? 'https://www.okx.com',
+  okxWs: env.OKX_WS_URL ?? 'wss://ws.okx.com:8443/ws/v5/public',
+  krakenRest: env.KRAKEN_REST_URL ?? 'https://api.kraken.com',
+  krakenWs: env.KRAKEN_WS_URL ?? 'wss://ws.kraken.com/v2',
+  /** how far apart (bps) the reference sources may be before the composite
+   *  leaves the furthest one out. */
   refDivergenceBps: num('REF_DIVERGENCE_BPS', 10),
 
   /** Binance taker fee (bps) for the benchmark — default VIP9 (2.25 bps),

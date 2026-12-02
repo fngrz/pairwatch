@@ -30,7 +30,7 @@ describe('toSnapshotRows — every expected leg becomes a row', () => {
     expect(rows.find((r) => r.side === 'sell')!.costBps).toBeCloseTo(5);
   });
   it('a simulated leg takes its gas from the executed swap and is stored as swap_sim; the rest fall back', () => {
-    const gas = { weiPerGas: 20_000_000n, calldataGas: 2_000, l1Gas: 2_000n, l1FeeWei: 0n, nativeUsd: 2000 };
+    const gas = { weiPerGas: 20_000_000n, calldataGas: 2_000, l1Gas: 2_000n, l1FeeWei: 0n, priceMethod: 'base_fee' as const, opFeeConstWei: 0n, opFeePerMGasWei: 0n, nativeUsd: 2000 };
     const sims = new Map([
       ['ETH/USDC|1000|buy', { out: 5n, gas: 150_000 }],
       ['ETH/USDC|1000|sell', { failure: 'swap reverted: transfer failed' }],
@@ -47,14 +47,14 @@ describe('toSnapshotRows — every expected leg becomes a row', () => {
   });
   it('gas: quoter estimate + 21k intrinsic + L1, priced at the block base fee, as bps of the size', () => {
     // 100,000 quoter gas + 21,000 intrinsic + 4,000 L1 gas = 125,000 gas × 0.02 gwei × $2,000 = $0.005
-    const gas = { weiPerGas: 20_000_000n, calldataGas: 0, l1Gas: 4_000n, l1FeeWei: 0n, nativeUsd: 2000 };
+    const gas = { weiPerGas: 20_000_000n, calldataGas: 0, l1Gas: 4_000n, l1FeeWei: 0n, priceMethod: 'base_fee' as const, opFeeConstWei: 0n, opFeePerMGasWei: 0n, nativeUsd: 2000 };
     const [buy, sell] = toSnapshotRows(outcome({ rows: [row({ askPx: 2002, bidPx: 1999, gasAsk: 100_000 })], gas }));
     expect(buy.gasUsed).toBe(125_000);
     expect(buy.gasUsd).toBeCloseTo(0.005, 9);
     expect(buy.gasBps).toBeCloseTo(0.05, 9); // $0.005 of $1,000
     expect(sell.gasBps).toBeNull();          // no estimate for this side → no invented gas
     // OP-stack L1 fee arrives in wei and is added on top
-    const op = { weiPerGas: 20_000_000n, calldataGas: 0, l1Gas: 0n, l1FeeWei: 1_000_000_000_000n, nativeUsd: 2000 };
+    const op = { weiPerGas: 20_000_000n, calldataGas: 0, l1Gas: 0n, l1FeeWei: 1_000_000_000_000n, priceMethod: 'base_fee' as const, opFeeConstWei: 0n, opFeePerMGasWei: 0n, nativeUsd: 2000 };
     const [b2] = toSnapshotRows(outcome({ rows: [row({ askPx: 2002, bidPx: 1999, gasAsk: 100_000 })], gas: op }));
     expect(b2.gasUsd).toBeCloseTo(121_000 * 20e6 / 1e18 * 2000 + 0.002, 9);
   });

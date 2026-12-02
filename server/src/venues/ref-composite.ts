@@ -1,28 +1,47 @@
-import type { RefDetail } from '@shared';
+import { REF_SOURCES, type RefDetail, type RefSource } from '@shared';
 
 /**
  * The reference price is a COMPOSITE of independent CEX sources, read AT A
  * MOMENT — the two pieces here are pure so both are unit-tested.
  *
- * compositeRef: Binance + Coinbase pair-terms mids → one mid.
- *  - both live and within `maxDivBps` of each other → their mean ('ok');
- *  - only one live → that one ('single'): a feed outage degrades the
- *    reference, it does not remove it;
- *  - both live but further apart than `maxDivBps` → one of them is wrong and
- *    two sources cannot say which, so the PRIMARY (Binance, the deeper book)
- *    is used and the tick says so ('diverged');
- *  - neither → null (no reference: rows become `no_reference`).
- * A third source would turn this into a true median; the statuses stay.
+ * compositeRef: each source's pair-terms mid (Binance, Coinbase, OKX, Kraken;
+ * 0 = that source has none) → one mid.
+ *  - the live sources span no more than `maxDivBps` → their MEDIAN ('ok');
+ *  - they span more → the source furthest from the median is wrong, or at
+ *    least alone: it is left out and the rest are asked again ('diverged',
+ *    with the `outliers` named). Three or four sources can outvote a bad one;
+ *  - down to two that still disagree → two sources cannot say which is wrong,
+ *    so the PREFERRED of them (REF_SOURCES order — Binance, the deepest book)
+ *    is used ('diverged');
+ *  - only one live → that one ('single'): an outage degrades the reference, it
+ *    does not remove it;
+ *  - none → null (no reference: rows become `no_reference`).
  */
-export function compositeRef(binance: number, coinbase: number, maxDivBps: number): RefDetail | null {
-  const b = binance > 0 ? binance : null;
-  const c = coinbase > 0 ? coinbase : null;
-  if (b == null && c == null) return null;
-  if (b == null || c == null) return { mid: (b ?? c)!, binance: b, coinbase: c, status: 'single' };
-  const mean = (b + c) / 2;
-  const divBps = (Math.abs(b - c) / mean) * 1e4;
-  if (divBps > maxDivBps) return { mid: b, binance: b, coinbase: c, status: 'diverged' };
-  return { mid: mean, binance: b, coinbase: c, status: 'ok' };
+export type RefMids = Partial<Record<RefSource, number>>;
+
+const medianOf = (xs: readonly number[]): number => {
+  const a = [...xs].sort((x, y) => x - y);
+  return (a[(a.length - 1) >> 1] + a[a.length >> 1]) / 2;
+};
+
+export function compositeRef(mids: RefMids, maxDivBps: number): RefDetail | null {
+  const sources = Object.fromEntries(REF_SOURCES.map((k) => [k, (mids[k] ?? 0) > 0 ? mids[k]! : null])) as Record<RefSource, number | null>;
+  let live = REF_SOURCES.filter((k) => sources[k] != null);
+  if (!live.length) return null;
+  if (live.length === 1) return { mid: sources[live[0]]!, sources, status: 'single' };
+  const outliers: RefSource[] = [];
+  for (;;) {
+    const vals = live.map((k) => sources[k]!);
+    const med = medianOf(vals);
+    const spanBps = ((Math.max(...vals) - Math.min(...vals)) / med) * 1e4;
+    if (spanBps <= maxDivBps) return outliers.length ? { mid: med, sources, status: 'diverged', outliers } : { mid: med, sources, status: 'ok' };
+    if (live.length === 2) return { mid: sources[live[0]]!, sources, status: 'diverged', outliers: [...outliers, live[1]] };
+    // furthest from the median; on a tie the less preferred source goes
+    let worst = live[0];
+    for (const k of live) if (Math.abs(sources[k]! - med) >= Math.abs(sources[worst]! - med)) worst = k;
+    outliers.push(worst);
+    live = live.filter((k) => k !== worst);
+  }
 }
 
 /**

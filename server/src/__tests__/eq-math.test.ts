@@ -120,6 +120,47 @@ describe('chainMatrix', () => {
   });
 });
 
+describe('chain rule — best per side vs one venue', () => {
+  // a is the cheapest place to BUY, b the cheapest place to SELL
+  const rows = [...both('a', 'arbitrum', 1, 9), ...both('b', 'arbitrum', 5, 3)];
+  const cells = venueCells(rows);
+  const at = (rule?: 'per-side' | 'one-venue') => chainMatrix(cells, [okChain('arbitrum')], ['arbitrum'], [1000], 'all', rule).arbitrum[1000];
+
+  it('per side (the default) takes the cheapest buy and the cheapest sell, which may be different venues', () => {
+    expect(at()).toMatchObject({ cost: 2, venueId: 'a', sellVenueId: 'b' });
+  });
+  it('one venue takes the single venue with the lowest two-sided cost', () => {
+    expect(at('one-venue')).toMatchObject({ cost: 4, venueId: 'b', sellVenueId: 'b' });
+  });
+  it('per side ranks each side WITH its gas', () => {
+    // cheap-px buys at 1 bps but burns 10 bps of gas; dear-px buys at 4 with none
+    const c = venueCells([
+      q('cheap-px', 'arbitrum', 'buy', 1, { gasBps: 10 }), q('cheap-px', 'arbitrum', 'sell', 2),
+      ...both('dear-px', 'arbitrum', 4, 6),
+    ]);
+    expect(chainMatrix(c, [okChain('arbitrum')], ['arbitrum'], [1000]).arbitrum[1000]).toMatchObject({ cost: 3, venueId: 'dear-px', sellVenueId: 'cheap-px', gasBps: 0 });
+  });
+  it('a one-sided venue can supply its side; a partial fill cannot', () => {
+    const c = venueCells([
+      q('buy-only', 'arbitrum', 'buy', 1), q('buy-only', 'arbitrum', 'sell', null),
+      q('thin', 'arbitrum', 'buy', 5), q('thin', 'arbitrum', 'sell', 0, { status: 'partial', filledFull: false }),
+      ...both('full', 'arbitrum', 6, 4),
+    ]);
+    expect(chainMatrix(c, [okChain('arbitrum')], ['arbitrum'], [1000]).arbitrum[1000]).toMatchObject({ cost: 2.5, venueId: 'buy-only', sellVenueId: 'full' });
+  });
+  it('a chain with no venue for one side stays empty', () => {
+    const c = venueCells([q('buy-only', 'arbitrum', 'buy', 1), q('buy-only', 'arbitrum', 'sell', null)]);
+    expect(chainMatrix(c, [okChain('arbitrum')], ['arbitrum'], [1000]).arbitrum[1000].cost).toBeNull();
+  });
+  it('the windowed median and the history series follow the same rule', () => {
+    expect(windowMatrix([cells, cells], ['arbitrum'], [1000]).arbitrum[1000].cost).toBe(2);
+    expect(windowMatrix([cells, cells], ['arbitrum'], [1000], 'all', 'one-venue').arbitrum[1000].cost).toBe(4);
+    const hist = rows.map((r) => ({ ...r, tickTs: 1 }));
+    expect(historyPoints(hist)[0].chains.arbitrum).toBe(2);
+    expect(historyPoints(hist, 'one-venue')[0].chains.arbitrum).toBe(4);
+  });
+});
+
 describe('venueWindowMatrix — where a VENUE usually sits', () => {
   const tick = (a1: number | null) => venueCells([
     ...(a1 == null ? [q('a1', 'arbitrum', 'buy', null), q('a1', 'arbitrum', 'sell', null)] : both('a1', 'arbitrum', a1, a1 + 2)),

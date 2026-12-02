@@ -1,25 +1,36 @@
-// The composite reference (Binance + Coinbase) and the per-second record it is
+// The composite reference (Binance, Coinbase, OKX, Kraken) and the per-second record it is
 // looked up in. Both are pure: the rules below are the whole contract.
 import { describe, expect, it } from 'vitest';
 import { compositeRef, RefRecorder } from '../ref-composite.js';
 import { toSnapshotRows } from '../../collector/rows.js';
 
 describe('compositeRef', () => {
-  it('averages two sources that agree', () => {
-    expect(compositeRef(2000, 2001, 10)).toEqual({ mid: 2000.5, binance: 2000, coinbase: 2001, status: 'ok' });
+  const none = { binance: null, coinbase: null, okx: null, kraken: null };
+  it('takes the median of the sources that agree', () => {
+    expect(compositeRef({ binance: 2000, coinbase: 2001 }, 10)).toEqual({ mid: 2000.5, sources: { ...none, binance: 2000, coinbase: 2001 }, status: 'ok' });
+    expect(compositeRef({ binance: 2000, coinbase: 2001, okx: 2000.4 }, 10)!.mid).toBe(2000.4);
+    expect(compositeRef({ binance: 2000, coinbase: 2001, okx: 2000.4, kraken: 2000.8 }, 10)).toMatchObject({ mid: 2000.6, status: 'ok' });
   });
-  it('uses the survivor when one source has no mid', () => {
-    expect(compositeRef(2000, 0, 10)).toEqual({ mid: 2000, binance: 2000, coinbase: null, status: 'single' });
-    expect(compositeRef(0, 2001, 10)).toEqual({ mid: 2001, binance: null, coinbase: 2001, status: 'single' });
+  it('uses the survivor when only one source has a mid', () => {
+    expect(compositeRef({ binance: 2000, coinbase: 0 }, 10)).toEqual({ mid: 2000, sources: { ...none, binance: 2000 }, status: 'single' });
+    expect(compositeRef({ kraken: 2001 }, 10)).toMatchObject({ mid: 2001, status: 'single' });
   });
-  it('falls back to Binance, and says so, when they disagree beyond the limit', () => {
+  it('leaves out the source that is far from the rest, and names it', () => {
+    // Coinbase is ~50 bps off; the other three span under 1 bp
+    expect(compositeRef({ binance: 2000, coinbase: 2010, okx: 2000.1, kraken: 1999.9 }, 10)).toMatchObject({ mid: 2000, status: 'diverged', outliers: ['coinbase'] });
+    // even Binance is outvoted when it is the one that is alone
+    expect(compositeRef({ binance: 2010, coinbase: 2000, okx: 2000.2 }, 10)).toMatchObject({ mid: 2000.1, status: 'diverged', outliers: ['binance'] });
+  });
+  it('two sources that disagree cannot say which is wrong: the preferred one is used', () => {
     // 2000 vs 2004 is ~20 bps apart
-    expect(compositeRef(2000, 2004, 10)).toEqual({ mid: 2000, binance: 2000, coinbase: 2004, status: 'diverged' });
-    // exactly inside the limit still averages
-    expect(compositeRef(2000, 2001.9, 10)!.status).toBe('ok');
+    expect(compositeRef({ binance: 2000, coinbase: 2004 }, 10)).toMatchObject({ mid: 2000, status: 'diverged', outliers: ['coinbase'] });
+    expect(compositeRef({ okx: 2004, kraken: 2000 }, 10)).toMatchObject({ mid: 2004, status: 'diverged', outliers: ['kraken'] });
+    // exactly inside the limit still agrees
+    expect(compositeRef({ binance: 2000, coinbase: 2001.9 }, 10)!.status).toBe('ok');
   });
-  it('is null when neither source has a mid', () => {
-    expect(compositeRef(0, 0, 10)).toBeNull();
+  it('is null when no source has a mid', () => {
+    expect(compositeRef({ binance: 0, coinbase: 0 }, 10)).toBeNull();
+    expect(compositeRef({}, 10)).toBeNull();
   });
 });
 

@@ -1,9 +1,10 @@
 import type { QuoteRow, VenueMeta, Pair, RefDetail } from '@shared';
+import { BboFeed, KRAKEN, OKX } from '../bbo-feed.js';
 import { PAIRS, TOKENS, ASSETS, assetOf, pairOf, wrapBasisFor } from '@shared';
 import { config } from '../config.js';
 import { BinanceFeed } from '../binance.js';
 import { CoinbaseFeed } from '../coinbase.js';
-import { compositeRef, RefRecorder } from './ref-composite.js';
+import { compositeRef, RefRecorder, type RefMids } from './ref-composite.js';
 import type { ReferenceRegistry } from './adapter.js';
 
 /** The CEX benchmark venue (role: 'reference'). The name carries its FEE TIER —
@@ -22,20 +23,36 @@ const COINBASE_QUOTE_USD: Record<string, string> = { USDT: 'USDT-USD' };
  *  API quote's own timestamp can be that old when its row is stored. */
 const RECORD_HORIZON_MS = 15 * 60_000;
 
-interface RefSample { pair: Map<string, [binance: number, coinbase: number]>; usd: Map<string, [binance: number, coinbase: number]> }
+/** OKX spot instrument of a Binance symbol ('ETHUSDT' → 'ETH-USDT'): OKX's
+ *  books are USDT-quoted like Binance's, so its path is the same construction. */
+const okxInst = (binanceSymbol: string): string => `${binanceSymbol.slice(0, -4)}-USDT`;
+/** Kraken product per base asset (USD books, like Coinbase). */
+const KRAKEN_PRODUCT: Record<string, string> = { ETH: 'ETH/USD', BTC: 'BTC/USD', BNB: 'BNB/USD', SOL: 'SOL/USD' };
+/** Kraken `<STABLE>/USD` book that converts a USD price into a stable's terms.
+ *  Unlike Coinbase, Kraken trades USDC against USD as a real market, so it is
+ *  used. Absent (USDG) = treated as USD, the same assumption as elsewhere. */
+const KRAKEN_QUOTE_USD: Record<string, string> = { USDT: 'USDT/USD', USDC: 'USDC/USD' };
+
+interface RefSample { pair: Map<string, RefMids>; usd: Map<string, RefMids> }
 
 /**
  * The CEX reference registry.
  *
- * THE REFERENCE IS A COMPOSITE of two independent sources — Binance and
- * Coinbase (ref-composite.ts: mean when they agree, the survivor when one is
- * down, Binance when they disagree) — and it is read AT A MOMENT: every second
- * both sources' pair-terms mids are recorded, so a tick anchors each chain to
+ * THE REFERENCE IS A COMPOSITE of four independent sources — Binance,
+ * Coinbase, OKX and Kraken (ref-composite.ts: their median when they agree, a
+ * source far from the rest left out, the survivor when the others are down) —
+ * and it is read AT A MOMENT: every second
+ * every source's pair-terms mid is recorded, so a tick anchors each chain to
  * the reference at that chain's block timestamp (`refForPair(market, atTs)`).
  *
  * Coinbase path:  refPx(pair) = base-USD mid × wrapBasis(pair) ÷ stable-USD
  * (USDC/USDG ÷ 1; USDT ÷ USDT-USD). Coinbase lists no WBTC book, so the wrap
  * basis is Binance's WBTCBTC on both paths.
+ *
+ * OKX path: the Binance construction on OKX's own USDT books and its own
+ * USDC-USDT cross. Kraken path: the Coinbase construction on Kraken's USD
+ * books, ÷ its own USDT/USD or USDC/USD book. Neither lists a WBTC/BTC book
+ * worth reading, so the wrap basis is Binance's on every path.
  *
  * Binance path (also the taker-walk benchmark, VIP9, for every tracked base
  * asset — all deep Binance spot books):
@@ -69,6 +86,11 @@ export function createReferenceRegistry(): ReferenceRegistry {
   const coinbase = new CoinbaseFeed([...new Set([
     ...Object.keys(ASSETS).map((k) => COINBASE_PRODUCT[k]).filter((s): s is string => !!s),
     ...PAIRS.map((p) => COINBASE_QUOTE_USD[p.quote]).filter((s): s is string => !!s),
+  ])]);
+  const okx = new BboFeed(OKX, [...baseSymbols, ...crossSymbols].map(okxInst));
+  const kraken = new BboFeed(KRAKEN, [...new Set([
+    ...Object.keys(ASSETS).map((k) => KRAKEN_PRODUCT[k]).filter((s): s is string => !!s),
+    ...PAIRS.map((p) => KRAKEN_QUOTE_USD[p.quote]).filter((s): s is string => !!s),
   ])]);
   const record = new RefRecorder<RefSample>(RECORD_HORIZON_MS);
   let sampler: ReturnType<typeof setInterval> | undefined;
@@ -119,16 +141,40 @@ export function createReferenceRegistry(): ReferenceRegistry {
     const q = cross ? coinbase.mid(cross) : 1;
     return q > 0 ? (usd * wrapFactor(pair)) / q : 0;
   };
+  /** OKX's base-asset USDT mid and pair-terms mid, live (0 = unavailable). */
+  const okxUsdt = (base: string): number => {
+    const a = assetOf(base);
+    return a ? okx.mid(okxInst(a.cexSymbol)) : 0;
+  };
+  const okxPairMid = (pair: Pair): number => {
+    const mid = okxUsdt(pair.base);
+    if (mid <= 0) return 0;
+    const cross = TOKENS[pair.quote]?.usdtCross;
+    const q = cross ? okx.mid(okxInst(cross)) : 1;
+    return q > 0 ? (mid * wrapFactor(pair)) / q : 0;
+  };
+  /** Kraken's base-asset USD mid and pair-terms mid, live (0 = unavailable). */
+  const krakenUsd = (base: string): number => {
+    const prod = KRAKEN_PRODUCT[base];
+    return prod ? kraken.mid(prod) : 0;
+  };
+  const krakenPairMid = (pair: Pair): number => {
+    const usd = krakenUsd(pair.base);
+    if (usd <= 0) return 0;
+    const cross = KRAKEN_QUOTE_USD[pair.quote];
+    const q = cross ? kraken.mid(cross) : 1;
+    return q > 0 ? (usd * wrapFactor(pair)) / q : 0;
+  };
   const sampleNow = (): RefSample => ({
-    pair: new Map(PAIRS.map((p) => [p.symbol, [binancePairMid(p), coinbasePairMid(p)]])),
-    usd: new Map(Object.keys(ASSETS).map((k) => [k, [baseUsdtMid(k), coinbaseUsd(k)]])),
+    pair: new Map(PAIRS.map((p) => [p.symbol, { binance: binancePairMid(p), coinbase: coinbasePairMid(p), okx: okxPairMid(p), kraken: krakenPairMid(p) }])),
+    usd: new Map(Object.keys(ASSETS).map((k) => [k, { binance: baseUsdtMid(k), coinbase: coinbaseUsd(k), okx: okxUsdt(k), kraken: krakenUsd(k) }])),
   });
   /** the recorded sample for a moment, else the live one. */
   const sampleAt = (atTs?: number): RefSample => (atTs === undefined ? undefined : record.at(atTs)) ?? sampleNow();
   const refForPair = (market: string, atTs?: number): RefDetail | null => {
     const of = (s: RefSample): RefDetail | null => {
       const v = s.pair.get(market);
-      return v ? compositeRef(v[0], v[1], config.refDivergenceBps) : null;
+      return v ? compositeRef(v, config.refDivergenceBps) : null;
     };
     // a recorded second in which NO source had a mid (the feeds were still
     // warming up after a boot) is not "no reference": use the live value.
@@ -138,7 +184,7 @@ export function createReferenceRegistry(): ReferenceRegistry {
   const assetUsdAt = (base: string, atTs?: number): number => {
     const of = (s: RefSample): number => {
       const v = s.usd.get(base);
-      return v ? compositeRef(v[0], v[1], config.refDivergenceBps)?.mid ?? 0 : 0;
+      return v ? compositeRef(v, config.refDivergenceBps)?.mid ?? 0 : 0;
     };
     const at = of(sampleAt(atTs));
     return at > 0 || atTs === undefined ? at : of(sampleNow());
@@ -146,11 +192,11 @@ export function createReferenceRegistry(): ReferenceRegistry {
 
   return {
     async start() {
-      // Coinbase must not hold boot hostage: the composite degrades to Binance alone.
-      await Promise.all([binance.start(), coinbase.start().catch(() => undefined)]);
+      // only Binance may hold boot: the others degrade the composite when absent.
+      await Promise.all([binance.start(), ...[coinbase, okx, kraken].map((f) => f.start().catch(() => undefined))]);
       sampler = setInterval(() => record.push(Date.now(), sampleNow()), 1000);
     },
-    stop() { if (sampler) clearInterval(sampler); binance.stop(); coinbase.stop(); },
+    stop() { if (sampler) clearInterval(sampler); binance.stop(); coinbase.stop(); okx.stop(); kraken.stop(); },
     metas: () => [BINANCE_VENUE],
     assetUsd: (base) => assetUsdAt(base),
     assetUsdAt,

@@ -11,6 +11,19 @@
       "port": 5173
     },
     {
+      "name": "dev-local",
+      "runtimeExecutable": "npm",
+      "runtimeArgs": [
+        "run",
+        "dev"
+      ],
+      "port": 5173,
+      "env": {
+        "TICK_ON_BOOT": "1",
+        "DATABASE_URL": "postgresql://localhost/pairwatch"
+      }
+    },
+    {
       "name": "dev-sim",
       "runtimeExecutable": "npm",
       "runtimeArgs": [

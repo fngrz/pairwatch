@@ -1,7 +1,7 @@
 import type { Express, Request, Response } from 'express';
 import {
-  CHAINS, MARKETS, PRODUCTS, SIZES_USD, TICK_INTERVAL_MS, marketsForKey, pairsOnChain, venueCells, venueWindowMatrix, windowMatrix,
-  type ChainId, type HistoryPoint, type HistoryResponse, type KindFilter, type MatrixResponse, type MetaResponse, type SnapshotResponse, type VenueCell,
+  CHAINS, MARKETS, PRODUCTS, SIZES_USD, TICK_INTERVAL_MS, chainBest, marketsForKey, pairsOnChain, venueCells, venueWindowMatrix, windowMatrix,
+  type ChainId, type ChainRule, type HistoryPoint, type HistoryResponse, type KindFilter, type MatrixResponse, type MetaResponse, type SnapshotResponse, type VenueCell,
   type VenueMatrixResponse, type WindowStat,
 } from '@shared';
 import type { DataSource } from './datasource/index.js';
@@ -47,6 +47,11 @@ function timeParam(v: unknown): number | undefined {
   return Number.isFinite(n) ? n : undefined;
 }
 
+/** `rule=one-venue` selects the single-venue chain rule; anything else is per-side. */
+function ruleParam(v: unknown): ChainRule {
+  return str(v) === 'one-venue' ? 'one-venue' : 'per-side';
+}
+
 /** the span a matrix is taken over: an explicit `from`/`to` (a date range), or
  *  a ROLLING `window` ending at the last complete snapshot (24h = 96 ticks).
  *  An explicit span never reaches past the last complete snapshot. */
@@ -62,7 +67,7 @@ function spanOf(query: Request['query'], lastTs: number): { from: number; to: nu
 }
 
 /** group history rows into one point per tick: chain cost + venue cell cost. */
-export function historyPoints(rows: readonly HistoryRow[]): HistoryPoint[] {
+export function historyPoints(rows: readonly HistoryRow[], rule: ChainRule = 'per-side'): HistoryPoint[] {
   const byTick = new Map<number, HistoryRow[]>();
   for (const r of rows) {
     const list = byTick.get(r.tickTs);
@@ -71,14 +76,14 @@ export function historyPoints(rows: readonly HistoryRow[]): HistoryPoint[] {
   const points: HistoryPoint[] = [];
   for (const [tickTs, tickRows] of [...byTick].sort((a, b) => a[0] - b[0])) {
     const point: HistoryPoint = { tickTs, chains: {}, venues: {} };
-    const filled = new Map<ChainId, number[]>();
+    const byChain = new Map<ChainId, VenueCell[]>();
     for (const c of venueCells(tickRows)) {
       point.venues[`${c.venueId}|${c.market}`] = c.cellCost;
-      const list = filled.get(c.chain) ?? [];
-      if (c.cellCost != null) list.push(c.cellCost);
-      filled.set(c.chain, list);
+      const list = byChain.get(c.chain);
+      if (list) list.push(c); else byChain.set(c.chain, [c]);
     }
-    for (const [chain, costs] of filled) point.chains[chain] = costs.length ? Math.min(...costs) : null;
+    // rows are one size, so the chain's cost is taken at that size
+    for (const [chain, cells] of byChain) point.chains[chain] = chainBest(cells, cells[0].sizeUsd, rule)?.cost ?? null;
     points.push(point);
   }
   return points;
@@ -130,7 +135,7 @@ export function registerSnapshotApi(app: Express, source: DataSource, store: Sna
     const to = timeParam(req.query.to) ?? Date.now();
     const from = Math.max(timeParam(req.query.from) ?? to - HISTORY_DEFAULT_MS, to - HISTORY_MAX_MS);
     const rows = await store.history(markets, size, from, to);
-    const body: HistoryResponse = { market, sizeUsd: size, points: historyPoints(rows) };
+    const body: HistoryResponse = { market, sizeUsd: size, points: historyPoints(rows, ruleParam(req.query.rule)) };
     res.json(body);
   }));
 
@@ -155,7 +160,7 @@ export function registerSnapshotApi(app: Express, source: DataSource, store: Sna
     const perTick: VenueCell[][] = [...byTick.values()].map((tickRows) => venueCells(tickRows).filter((c) => !onlyVenues || onlyVenues.includes(c.venueId)));
     const chainIds = [...new Set(venueMeta().filter((v) => v.role === 'venue').map((v) => v.chain).filter((c): c is ChainId => !!c))]
       .filter((c) => !onlyChains || onlyChains.includes(c));
-    const body: MatrixResponse = { market, from, to, ticks: ticks.length, matrix: windowMatrix(perTick, chainIds, [...SIZES_USD], kind) };
+    const body: MatrixResponse = { market, from, to, ticks: ticks.length, matrix: windowMatrix(perTick, chainIds, [...SIZES_USD], kind, ruleParam(req.query.rule)) };
     res.json(body);
   }));
 

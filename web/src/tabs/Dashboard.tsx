@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import {
   chainMatrix,
-  type ChainCell, type ChainMatrix, type HistoryResponse, type MatrixResponse, type TickInfo, type VenueCell, type VenueMatrixResponse, type WindowStat,
+  type ChainCell, type ChainMatrix, type ChainRule, type HistoryResponse, type MatrixResponse, type TickInfo, type VenueCell, type VenueMatrixResponse, type WindowStat,
 } from '@shared';
 import { useDashboard, ARB_CHAINS, type DateRange } from '../store';
 import { C, KIND_LABEL, chainColor } from '../theme';
@@ -203,16 +203,25 @@ export function DashboardTab() {
     if (!d.range || !span) { setWindowed(null); return; }
     let live = true;
     setWindowed(null);
-    fetchMatrix(product.id, span.from, span.to, venueSel ? venueSel.split(',') : [], chainSel ? chainSel.split(',') : [])
+    fetchMatrix(product.id, span.from, span.to, venueSel ? venueSel.split(',') : [], chainSel ? chainSel.split(',') : [], d.chainRule)
       .then((m) => { if (live) setWindowed(m); }).catch(() => undefined);
     return () => { live = false; };
-  }, [d.range, span?.from, span?.to, product.id, venueSel, chainSel]);
+  }, [d.range, span?.from, span?.to, product.id, venueSel, chainSel, d.chainRule]);
 
   const lastMatrix = useMemo(
-    () => chainMatrix(activeCells, d.latest?.chains ?? [], selChains, d.sizes),
-    [activeCells, d.latest, selChains, d.sizes],
+    () => chainMatrix(activeCells, d.latest?.chains ?? [], selChains, d.sizes, 'all', d.chainRule),
+    [activeCells, d.latest, selChains, d.sizes, d.chainRule],
   );
-  const matrix: ChainMatrix | null = !d.range ? lastMatrix : windowed?.matrix ?? null;
+  /** the unit factor: 1 = per trade, 2 = round trip (buy + sell). Applied where
+   *  a cost leaves the shared maths for the screen, never inside it. */
+  const k = d.unit === 'round' ? 2 : 1;
+  const matrix: ChainMatrix | null = useMemo(() => {
+    const m = !d.range ? lastMatrix : windowed?.matrix ?? null;
+    if (!m || k === 1) return m;
+    const x = (v: number | null): number | null => (v == null ? null : v * k);
+    return Object.fromEntries(Object.entries(m).map(([chain, bySize]) => [chain,
+      Object.fromEntries(Object.entries(bySize).map(([s, c]) => [s, { ...c, cost: x(c.cost), gasBps: x(c.gasBps), deltaBest: x(c.deltaBest) }]))]));
+  }, [d.range, lastMatrix, windowed, k]);
   /** a chain whose venues are all switched off is empty by choice, not by the market. */
   const deselected = (chain: string): boolean => productCells.some((c) => c.chain === chain) && !activeCells.some((c) => c.chain === chain);
 
@@ -237,13 +246,14 @@ export function DashboardTab() {
 
   const timeSeries: ChartSeries[] = useMemo(() => shown.map((v) => ({
     id: v.key, label: v.label, name: v.name, chain: { id: v.chain, name: d.chainName(v.chain) }, color: chainColor(v.chain, d.theme), dash: KIND_DASH[v.kindOf], kind: KIND_LABEL[v.kindOf] ?? v.kindOf, kindRank: KIND_ORDER.indexOf(v.kindOf),
-    points: (hist?.points ?? []).map((p) => ({ x: p.tickTs, y: p.venues[v.key] ?? null })),
-  })), [shown, hist, d.theme]);
+    points: (hist?.points ?? []).map((p) => ({ x: p.tickTs, y: p.venues[v.key] == null ? null : p.venues[v.key]! * k })),
+  })), [shown, hist, d.theme, k]);
 
+  const xk = (v: number | null): number | null => (v == null ? null : v * k);
   const sizeSeries: ChartSeries[] = useMemo(() => shown.map((v) => ({
     id: v.key, label: v.label, name: v.name, chain: { id: v.chain, name: d.chainName(v.chain) }, color: chainColor(v.chain, d.theme), dash: KIND_DASH[v.kindOf], kind: KIND_LABEL[v.kindOf] ?? v.kindOf, kindRank: KIND_ORDER.indexOf(v.kindOf),
-    points: d.sizes.map((s) => ({ x: s, y: sliderCells.find((c) => `${c.venueId}|${c.market}` === v.key && c.sizeUsd === s)?.cellCost ?? null })),
-  })), [shown, sliderCells, d.sizes, d.theme]);
+    points: d.sizes.map((s) => ({ x: s, y: xk(sliderCells.find((c) => `${c.venueId}|${c.market}` === v.key && c.sizeUsd === s)?.cellCost ?? null) })),
+  })), [shown, sliderCells, d.sizes, d.theme, k]);
 
   // ── the per-venue table: venue × size at the slider's snapshot, or the span's aggregate ──
   const vtable = useMemo(() => {
@@ -252,13 +262,13 @@ export function DashboardTab() {
         const w = venueWin?.venues[key]?.[s];
         if (!w) return { cost: null, buy: null, sell: null, gas: null, reason: venueWin ? 'no snapshot in this span' : 'loading…' };
         return {
-          cost: w.cost, buy: w.buyCost, sell: w.sellCost, gas: null, filled: w.filled, total: w.total,
+          cost: xk(w.cost), buy: w.buyCost, sell: w.sellCost, gas: null, filled: w.filled, total: w.total,
           reason: w.cost != null ? null : w.filled === 0 ? `never filled ${sizeLabel(s)} in this span` : `filled ${sizeLabel(s)} in only ${w.filled} of ${w.total} snapshots — too few for a median`,
         };
       }
       const c = sliderCells.find((x) => `${x.venueId}|${x.market}` === key && x.sizeUsd === s);
       if (!c) return { cost: null, buy: null, sell: null, gas: null, reason: 'not tracked at this snapshot' };
-      return { cost: c.cellCost, buy: c.buyCost, sell: c.sellCost, gas: c.gasBps, reason: c.cellCost == null ? c.reason ?? c.status.replace(/_/g, ' ') : null };
+      return { cost: xk(c.cellCost), buy: c.buyCost, sell: c.sellCost, gas: xk(c.gasBps), reason: c.cellCost == null ? c.reason ?? c.status.replace(/_/g, ' ') : null };
     };
     const rows = shown.map((v) => ({ v, market: v.key.split('|')[1], cells: new Map(d.sizes.map((s) => [s, cellOf(v.key, s)] as const)) }));
     // the cheapest venue per size column, across the whole table (not per group)
@@ -282,7 +292,7 @@ export function DashboardTab() {
         .sort((a, b) => KIND_ORDER.indexOf(a) - KIND_ORDER.indexOf(b))
         .map((kind) => ({ key: kind as string, label: `${KIND_LABEL[kind] ?? kind}s`, chain: null as string | null, rows: live.filter((r) => r.v.kindOf === kind).sort(byCost) }));
     return { groups: groups.filter((g) => g.rows.length), best, worst };
-  }, [shown, sliderCells, venueWin, agg, selChains, d.sizes, size, groupBy, d.chainName]);
+  }, [shown, sliderCells, venueWin, agg, selChains, d.sizes, size, groupBy, d.chainName, k]);
 
   if (!d.meta) {
     return <div style={{ padding: 40, fontSize: 11, color: d.error ? C.red : C.faint }}>{d.error ? `Cannot reach the API — ${d.error}` : 'loading…'}</div>;
@@ -346,19 +356,25 @@ export function DashboardTab() {
             isOn={(c) => !d.chainOff[c]} onToggle={d.toggleChain} onSetAll={d.setChains} />
           <MultiSelect label="VENUES" options={venueKeys.map((v) => ({ value: v.venueId, label: v.label, color: chainColor(v.chain, d.theme) }))}
             isOn={(v) => !d.venueOff[v]} onToggle={d.toggleVenue} onSetAll={d.setVenues} quick={quick} />
+          <Select label="COST" value={d.unit} options={[{ value: 'trade', label: 'Per trade' }, { value: 'round', label: 'Round trip' }]} onChange={(v) => d.set('unit', v as 'trade' | 'round')} />
         </div>
       </Panel>
 
       {/* ── 1. chain cost matrix ── */}
       <Panel>
-        <SectionHead title="Chain Overview" right={
+        <SectionHead title="Chain Overview" right={<span style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+          <Select label="CHAIN COST" value={d.chainRule} options={[{ value: 'per-side', label: 'Best per side' }, { value: 'one-venue', label: 'Single venue' }]} onChange={(v) => d.set('chainRule', v as ChainRule)} />
           <MoreInfo label="About the chain overview">
-            <div style={{ color: C.text }}>{product.label} · best venue per chain, {selText} · {viewNote}</div>
-            <div>Each cell is the chain's best venue cost in bps from the reference price, gas included; under it, the distance from the best chain in the column. Lower is better.</div>
-            <div>The reference price is the average of the Binance and Coinbase mid prices at the moment of each chain's block.</div>
-            {d.range && <div>Over a date range each cell is the median: take each snapshot's best-venue cost and show the middle one; n/N is how many of the range's snapshots the chain filled that size in — under half and the cell stays empty.</div>}
+            <div style={{ color: C.text }}>{product.label} · {d.chainRule === 'per-side' ? 'best venue per side' : 'best single venue'} per chain, {selText} · {viewNote}</div>
+            <div>Each cell is the chain's cost in bps from the reference price, gas included; under it, the distance from the best chain in the column. Lower is better.</div>
+            <div>{d.chainRule === 'per-side'
+              ? 'Best per side: the cheapest venue to buy on and the cheapest to sell on, each with its gas, averaged — the two can be different venues, as a router would choose.'
+              : 'Single venue: the one venue with the lowest cost when it fills both the buy and the sell.'}</div>
+            <div>{d.unit === 'round' ? 'Costs are shown per round trip: buying and then selling the size (twice the per-trade figure).' : 'Costs are shown per trade: the average of buying and selling the size (half a round trip).'}</div>
+            <div>The reference price is the median of the Binance, Coinbase, OKX and Kraken mid prices at the moment of each chain's block.</div>
+            {d.range && <div>Over a date range each cell is the median: take each snapshot's chain cost and show the middle one; n/N is how many of the range's snapshots the chain filled that size in — under half and the cell stays empty.</div>}
             <div>Inside a column the best chain's cell is green and the worst chain's is red; the ones between have no fill. The red figure under a cost is its distance from the best chain. The shaded column is the selected size. An empty cell has no value — hover it for the reason.</div>
-          </MoreInfo>} />
+          </MoreInfo></span>} />
         <div style={{ overflowX: 'auto' }}>
           <table style={{ borderCollapse: 'collapse', width: '100%', minWidth: 920, fontSize: 11 }}>
             <thead>
@@ -386,12 +402,18 @@ export function DashboardTab() {
                           style={{ padding: '6px 10px', borderLeft: `1px solid ${C.line3}`, height: 46, background: colBg(s) }} />
                       );
                     }
-                    const v = cell.venueId ? d.venuesById[cell.venueId] : undefined;
+                    const vName = (id: string | null): string => (id ? d.venuesById[id]?.name ?? id : '—');
+                    const split = cell.venueId !== cell.sellVenueId || cell.market !== cell.sellMarket;
                     const card = (
-                      <CostCard title={`${cell.market ?? product.label} • ${sizeLabel(s)}`} cost={cell.cost} gas={cell.gasBps} delta={cell.deltaBest ?? 0} bestText="Best chain at this size">
-                        {cell.venueId
-                          ? <div style={{ color: C.text3 }}>Best Venue: <b style={{ color: C.textStrong }}>{v?.name ?? cell.venueId}</b></div>
-                          : <div style={{ color: C.text3 }}>Median of the best venue over {cell.filled} of {cell.total} snapshots</div>}
+                      <CostCard title={`${split ? product.label : cell.market ?? product.label} • ${sizeLabel(s)}`} cost={cell.cost} gas={cell.gasBps} delta={cell.deltaBest ?? 0} bestText="Best chain at this size">
+                        {!cell.venueId
+                          ? <div style={{ color: C.text3 }}>Median of the chain's cost over {cell.filled} of {cell.total} snapshots</div>
+                          : !split
+                            ? <div style={{ color: C.text3 }}>Best Venue: <b style={{ color: C.textStrong }}>{vName(cell.venueId)}</b></div>
+                            : <>
+                              <div style={{ color: C.text3 }}>Best Buy: <b style={{ color: C.textStrong }}>{vName(cell.venueId)}</b>{cell.market !== cell.sellMarket ? ` · ${cell.market}` : ''}</div>
+                              <div style={{ color: C.text3 }}>Best Sell: <b style={{ color: C.textStrong }}>{vName(cell.sellVenueId)}</b>{cell.market !== cell.sellMarket ? ` · ${cell.sellMarket}` : ''}</div>
+                            </>}
                       </CostCard>
                     );
                     return (

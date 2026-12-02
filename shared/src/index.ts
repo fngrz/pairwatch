@@ -506,13 +506,21 @@ export interface TickInfo {
 
 /** How one market's reference mid was formed at one moment: the composite and
  *  the per-source pair-terms mids behind it (null = that source had none). */
+/** the exchanges the reference is formed from, in order of preference (the
+ *  first live one is used when no two sources agree). */
+export const REF_SOURCES = ['binance', 'coinbase', 'okx', 'kraken'] as const;
+export type RefSource = (typeof REF_SOURCES)[number];
+export const REF_SOURCE_NAME: Record<RefSource, string> = { binance: 'Binance', coinbase: 'Coinbase', okx: 'OKX', kraken: 'Kraken' };
+
 export interface RefDetail {
   mid: number;
-  binance: number | null;
-  coinbase: number | null;
-  /** ok = both sources, in agreement · single = one source only ·
-   *  diverged = they disagree beyond the threshold, Binance used. */
+  /** each source's own pair-terms mid at that moment; null = it had none. */
+  sources: Record<RefSource, number | null>;
+  /** ok = the live sources agree, their median is used · single = one source
+   *  only · diverged = some source was further from the rest than the
+   *  threshold and was left out (`outliers`). */
   status: 'ok' | 'single' | 'diverged';
+  outliers?: RefSource[];
 }
 
 export interface TickChain {
@@ -604,6 +612,12 @@ export interface VenueCell {
   cellCost: number | null;
   /** mean gas cost of the two sides in bps, when both were measured. */
   gasBps: number | null;
+  /** each side's own gas (bps) and whether that side ALONE is a full fill with
+   *  a cost — what the per-side chain rule picks from. */
+  buyGasBps: number | null;
+  sellGasBps: number | null;
+  buyOk: boolean;
+  sellOk: boolean;
   /** 'ok', or the status of the side that keeps the cell empty. */
   status: QuoteStatus;
   reason: string | null;
@@ -653,7 +667,9 @@ export function venueCells(rows: readonly SnapshotQuote[], opts: { includeGas?: 
       venueId: any.venueId, chain: any.chain, venueKind: any.venueKind, market: any.market, sizeUsd: any.sizeUsd,
       buyCost, sellCost,
       cellCost: status === 'ok' && buyCost != null && sellCost != null ? (buyCost + sellCost) / 2 : null,
-      gasBps, status, reason,
+      gasBps, buyGasBps: buy?.gasBps ?? null, sellGasBps: sell?.gasBps ?? null,
+      buyOk: buy?.status === 'ok' && buyCost != null, sellOk: sell?.status === 'ok' && sellCost != null,
+      status, reason,
     });
   }
   return out;
@@ -684,9 +700,14 @@ export interface ChainCell {
    *  that fill the full size. Windowed: the MEDIAN over the window's snapshots
    *  of that per-snapshot best cost. */
   cost: number | null;
-  /** the venue that sets the cost (last snapshot only; null when windowed). */
+  /** the venue that sets the cost (last snapshot only; null when windowed).
+   *  Under the per-side rule this is the BUY side's venue. */
   venueId: string | null;
   market: string | null;
+  /** the SELL side's venue and pair — the same as venueId/market under the
+   *  one-venue rule, and whenever one venue is cheapest on both sides. */
+  sellVenueId: string | null;
+  sellMarket: string | null;
   /** the gas part of `cost`, bps (windowed: the median of the best venue's gas). */
   gasBps: number | null;
   /** windowed only: snapshots in which the chain filled this size / snapshots
@@ -725,15 +746,42 @@ function rankColumns(m: ChainMatrix, chainIds: readonly ChainId[], sizes: readon
   return m;
 }
 
-/** the chain's best venue at one size among `cells` (already one chain). */
-function bestCell(cells: readonly VenueCell[], size: number): VenueCell | undefined {
-  let best: VenueCell | undefined;
-  for (const c of cells) if (c.sizeUsd === size && c.cellCost != null && (!best || c.cellCost < best.cellCost!)) best = c;
-  return best;
+/**
+ * How a chain's cost is taken from its venues.
+ *  - 'per-side' (default): the cheapest BUY and the cheapest SELL on the chain,
+ *    each ranked with its gas, averaged — what a router does, since a trader
+ *    buying does not care where selling is cheapest. The two sides may be
+ *    different venues.
+ *  - 'one-venue': the single venue with the lowest two-sided cost.
+ */
+export type ChainRule = 'per-side' | 'one-venue';
+export const CHAIN_RULES: readonly ChainRule[] = ['per-side', 'one-venue'];
+
+export interface ChainBest { cost: number; gasBps: number | null; buy: VenueCell; sell: VenueCell }
+
+/** the chain's cost at one size among `cells` (already one chain). */
+export function chainBest(cells: readonly VenueCell[], size: number, rule: ChainRule = 'per-side'): ChainBest | undefined {
+  if (rule === 'one-venue') {
+    let best: VenueCell | undefined;
+    for (const c of cells) if (c.sizeUsd === size && c.cellCost != null && (!best || c.cellCost < best.cellCost!)) best = c;
+    return best ? { cost: best.cellCost!, gasBps: best.gasBps, buy: best, sell: best } : undefined;
+  }
+  let buy: VenueCell | undefined, sell: VenueCell | undefined;
+  for (const c of cells) {
+    if (c.sizeUsd !== size) continue;
+    if (c.buyOk && (!buy || c.buyCost! < buy.buyCost!)) buy = c;
+    if (c.sellOk && (!sell || c.sellCost! < sell.sellCost!)) sell = c;
+  }
+  if (!buy || !sell) return undefined;
+  return {
+    cost: (buy.buyCost! + sell.sellCost!) / 2,
+    gasBps: buy.buyGasBps != null && sell.sellGasBps != null ? (buy.buyGasBps + sell.sellGasBps) / 2 : null,
+    buy, sell,
+  };
 }
 
 /**
- * The matrix at ONE snapshot: per chain × size, the best venue's cell cost,
+ * The matrix at ONE snapshot: per chain × size, the chain's cost under `rule`,
  * ranked within each size column. `cells` must already be restricted to the
  * product's markets.
  */
@@ -743,6 +791,7 @@ export function chainMatrix(
   chainIds: readonly ChainId[],
   sizes: readonly number[],
   kind: KindFilter = 'all',
+  rule: ChainRule = 'per-side',
 ): ChainMatrix {
   const out: ChainMatrix = {};
   for (const chain of chainIds) {
@@ -751,7 +800,7 @@ export function chainMatrix(
     const onChain = cells.filter((c) => c.chain === chain);
     const ofKind = onChain.filter((c) => kindOk(c, kind));
     for (const size of sizes) {
-      const best = bestCell(ofKind, size);
+      const best = chainBest(ofKind, size, rule);
       let reason: string | null = null;
       if (!best) {
         if (status?.status === 'rpc_down') reason = status.reason ?? 'RPC down at this tick';
@@ -764,7 +813,8 @@ export function chainMatrix(
       }
       out[chain][size] = {
         chain, sizeUsd: size,
-        cost: best?.cellCost ?? null, venueId: best?.venueId ?? null, market: best?.market ?? null,
+        cost: best?.cost ?? null, venueId: best?.buy.venueId ?? null, market: best?.buy.market ?? null,
+        sellVenueId: best?.sell.venueId ?? null, sellMarket: best?.sell.market ?? null,
         gasBps: best?.gasBps ?? null, rank: null, deltaBest: null, reason,
       };
     }
@@ -774,7 +824,7 @@ export function chainMatrix(
 
 /**
  * The matrix over a WINDOW of snapshots: per chain × size, the median over the
- * window of each snapshot's best-venue cost. One good moment cannot flatter a
+ * window of each snapshot's chain cost (under `rule`). One good moment cannot flatter a
  * chain here — the median is where it usually sits.
  *
  * `ticks` holds one entry per COMPLETE snapshot in the window (its venue
@@ -789,6 +839,7 @@ export function windowMatrix(
   chainIds: readonly ChainId[],
   sizes: readonly number[],
   kind: KindFilter = 'all',
+  rule: ChainRule = 'per-side',
 ): ChainMatrix {
   const total = ticks.length;
   const out: ChainMatrix = {};
@@ -802,9 +853,9 @@ export function windowMatrix(
       const costs: number[] = [];
       const gases: number[] = [];
       for (const cells of perTickKind) {
-        const best = bestCell(cells, size);
+        const best = chainBest(cells, size, rule);
         if (!best) continue;
-        costs.push(best.cellCost!);
+        costs.push(best.cost);
         if (best.gasBps != null) gases.push(best.gasBps);
       }
       const enough = costs.length > 0 && costs.length * 2 >= total;
@@ -817,7 +868,7 @@ export function windowMatrix(
       }
       out[chain][size] = {
         chain, sizeUsd: size,
-        cost: enough ? percentile(costs, 0.5) : null, venueId: null, market: null,
+        cost: enough ? percentile(costs, 0.5) : null, venueId: null, market: null, sellVenueId: null, sellMarket: null,
         gasBps: enough && gases.length ? percentile(gases, 0.5) : null,
         filled: costs.length, total, rank: null, deltaBest: null, reason,
       };
