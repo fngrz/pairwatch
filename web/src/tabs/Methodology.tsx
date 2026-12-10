@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react';
-import { REF_SOURCES, REF_SOURCE_NAME } from '@shared';
+import { CEX_TAKER_FEE_BPS, REF_SOURCES, REF_SOURCE_NAME } from '@shared';
 import { C } from '../theme';
 import { useDashboard } from '../store';
 import { Panel, SectionHead, NextUpdate, PAGE_PAD } from '../components/ui';
@@ -48,8 +48,8 @@ export function MethodologyTab() {
         <P>Every {minutes} minutes a <B>snapshot</B> is taken of {chains}. For every venue, pair and size, it records the price to <B>buy</B> the size and the price to <B>sell</B> it.</P>
         <List items={[
           <>Sizes: <B>{sizes}</B>, in US dollars.</>,
-          <><B>Nothing is traded.</B> On the EVM chains every price is a <B>simulation</B>: the venue's own contract is run for that exact size at the snapshot's block, and the real swap is then executed in a simulation at the same block to measure its gas. If the two disagree by more than 0.5 bps, it is flagged.</>,
-          <>Aggregator prices are <B>quotes</B> from the aggregator's API. KyberSwap's are re-checked by simulating its transaction at the largest size; 0x's and the Solana aggregators' are not simulated.</>,
+          <><B>Nothing is traded.</B> On the EVM chains every price is a <B>simulation</B>: the venue's own contract is run for that exact size at the snapshot's block, and the transaction a user would send to the venue's router is then executed in a simulation at the same block to measure its gas. If the two disagree by more than 0.5 bps, it is flagged.</>,
+          <>Aggregator prices are <B>quotes</B> from the aggregator's API. Each quote is then checked: the transaction the aggregator built for it is executed in a simulation, and the gap is shown under Router Quotes Against Simulation. DFlow is the exception and is not simulated.</>,
           <>All of a chain's venues are read at <B>one block</B>, so they are comparable with each other.</>,
         ]} />
       </Section>
@@ -84,9 +84,10 @@ export function MethodologyTab() {
       <Section title="Gas">
         <P>The cost of sending the transaction is <B>always included</B>, converted to bps of the trade size. It dominates small trades and is negligible for large ones. This section covers the EVM chains; Solana has its own section below.</P>
         <List items={[
-          <><B>How much gas.</B> Each swap is executed in a simulation at the snapshot's block, and the gas it used is measured. The fixed cost of any transaction and of its data is added.</>,
+          <><B>How much gas.</B> Each swap is executed in a simulation at the snapshot's block as the transaction a user would send to the venue's own router (Uniswap's SwapRouter and Universal Router, PancakeSwap's, Aerodrome's, WOOFi's, Metric's), with a 0.5% slippage limit. The gas it used is measured, so the router's share is included. The fixed cost of any transaction and of that transaction's data is added.</>,
           <><B>At what price.</B> The median price per unit of gas that the block's transactions really paid, as recorded in their receipts, i.e. the base fee plus any priority fee the chain collected. It is read the same way on every chain.</>,
-          <><B>Data posted to Ethereum.</B> Arbitrum One, Robinhood Chain and Base also charge for publishing the transaction to Ethereum; that is read from each chain and added.</>,
+          <><B>Data posted to Ethereum.</B> Arbitrum One, Robinhood Chain and Base also charge for publishing the transaction to Ethereum. That is read from each chain for the swap's own transaction and added, so a venue whose transactions are larger pays more.</>,
+          <><B>Approvals are not counted.</B> The wallet is assumed to have already approved the router, as it would after its first trade.</>,
         ]} />
       </Section>
 
@@ -95,6 +96,7 @@ export function MethodologyTab() {
           <><B>AMMs</B> (Uniswap, PancakeSwap, Aerodrome and others): priced by the pool's own on-chain quoter at the block.</>,
           <><B>PropAMMs</B>: pools priced by a market maker. Only those whose real swap can be simulated are included.</>,
           <><B>Aggregators</B> (KyberSwap, 0x, Jupiter, DFlow): the price a trader gets by sending the whole size to the router, which may split it across pools. These come from the aggregator's API, so they are tied to a moment rather than a block.</>,
+          <><B>LunarBase is excluded</B> from every KyberSwap and 0x quote. Routes through it gave very different prices depending on the router (0x's were 20 to 240 bps worse than its own alternative), so it is left out until that is understood.</>,
         ]} />
       </Section>
 
@@ -102,9 +104,44 @@ export function MethodologyTab() {
         <P>Solana is measured differently from the EVM chains, so its figures are less exact.</P>
         <List items={[
           <><B>Aggregators only.</B> Prices are Jupiter's and DFlow's quotes for the whole size. Individual Solana pools are not measured.</>,
-          <><B>Quotes, not simulations.</B> The swap is not executed, so a price that would change before a real transaction lands is not caught.</>,
+          <><B>Quotes, checked by simulation where possible.</B> The stored price is the quote. Jupiter's transaction for it is then simulated using a real funded wallet, for trades that spend USDC or SOL; other trades, and all of DFlow's, are not simulated. Without a Jupiter API key only three sizes are simulated, to stay inside its rate limit.</>,
           <><B>A moment, not a block.</B> Each quote is compared with the reference at the time the quote was made.</>,
           <><B>Sending cost.</B> It is what recent Jupiter swaps actually paid: the signature fee, the priority fee and any Jito tip, taken as the median over the latest blocks. The same figure is applied to every Solana quote, whatever its route.</>,
+        ]} />
+      </Section>
+
+      <Section title="Router Quotes Against Simulation">
+        <P>A router's price is a promise from its API. To see whether the promise holds, its own transaction is executed in a simulation right after each quote.</P>
+        <List items={[
+          <><B>EVM chains.</B> The transaction KyberSwap or 0x returns is sent in a simulation at the chain's latest state, from a wallet given the tokens for the purpose. What arrives is compared with what was quoted.</>,
+          <><B>The figure</B> is how much less arrived than was quoted, in bps. Negative means more arrived. A transaction that fails is counted separately.</>,
+          <><B>Timing.</B> The simulation runs as soon as the router's transaction is in hand: with the quote for 0x, and after one more API call for KyberSwap and Jupiter. The delay is measured for every trade and shown per router.</>,
+          <><B>Net of price movement.</B> The price can move during that delay. A second figure takes out how far the reference price moved between the quote and the simulation (a rising price hurts a buy and helps a sell). The reference is recorded once a second, so this changes little when the delay is under a second.</>,
+          <><B>Too late to count.</B> A simulation that ran more than 5 seconds after its quote is discarded, and so is one the chain's node refused to run. Those trades are shown as not simulated, never as failed.</>,
+          <><B>Direction.</B> The count of trades that came back short is shown too. Price movement goes both ways; a router that overstates its quotes comes back short nearly every time.</>,
+          <><B>What it cannot show.</B> It says the quote was executable when it was made. It does not say what a real transaction would get after waiting to be included.</>,
+        ]} />
+      </Section>
+
+      <Section title="Value of PropAMMs">
+        <P>To measure what propAMMs add, each router is asked for the same trade twice, back to back: once normally, and once with its propAMM sources excluded.</P>
+        <List items={[
+          <><B>The figure</B> is the cost with propAMMs minus the cost without them. Minus means propAMMs made that router's quote cheaper; plus means they made it more expensive. Both costs are shown under it.</>,
+          <><B>Same router, same moment, same size.</B> Only the set of allowed sources changes, so the difference is the propAMMs' contribution to that router.</>,
+          <>A trade whose route sent less than 1% through propAMMs is not asked twice; its difference is zero.</>,
+          <><B>What counts as a propAMM.</B> A pool whose price is set by a market maker's own model. Signed-quote systems (RFQ) and on-chain order books are not counted. A new propAMM that is not on the list yet is treated as an ordinary pool, which understates propAMMs.</>,
+          ...Object.entries(d.meta?.propAmmLists ?? {}).map(([id, list]) => <><B>{({ kyberswap: 'KyberSwap', zeroex: '0x', jupiter: 'Jupiter' } as Record<string, string>)[id] ?? id}</B> sources excluded: <span style={{ color: C.text3 }}>{list.join(', ')}</span>.</>),
+          <><B>Limits.</B> Two calls to a router a moment apart can differ on their own, so single snapshots are noisy; read the median over a day or more. It does not show whether a propAMM's price would still be there when a real transaction lands.</>,
+        ]} />
+      </Section>
+
+      <Section title="Centralised Exchanges">
+        <P>The reference price has no size and no fee. To compare with an actual trade on a centralised exchange, each exchange's order book is read at every snapshot.</P>
+        <List items={[
+          <><B>The book is walked</B> at each size: the average price to buy the size and to sell it, against that book's own mid price. That is the spread plus the depth the trade uses up.</>,
+          <><B>Books used.</B> The deepest dollar book per asset: USDT on Binance and OKX, USD on Coinbase and Kraken.</>,
+          <><B>The taker fee</B> is added on top and depends on the account, so it is a choice on the dashboard: none, the top published tier, or the entry tier. Entry / top, in bps: {Object.entries(CEX_TAKER_FEE_BPS).map(([ex, f]) => `${REF_SOURCE_NAME[ex as keyof typeof REF_SOURCE_NAME]} ${f.entry} / ${f.top}`).join(', ')}. Coinbase's figures are from third-party trackers and are unconfirmed.</>,
+          <><B>Not included:</B> deposit and withdrawal costs, and the time they take.</>,
         ]} />
       </Section>
 
@@ -121,10 +158,10 @@ export function MethodologyTab() {
       <Section title="What This Does Not Measure">
         <List items={[
           <><B>Whether a trade would land.</B> Prices can move between a quote and a real transaction; that slippage is not seen.</>,
-          <><B>Router overhead.</B> On EVM chains the swap is simulated directly against the pool, so the few thousand gas a router adds is left out.</>,
+          <><B>Other routers.</B> Gas is measured through each venue's own router. A wallet or aggregator that sends the trade through a different router pays a different amount.</>,
           <><B>Off-chain tips</B> on Solana, and a per-route Solana cost.</>,
           <><B>Protection from front-running</B>, failed transactions, and the time a trade takes.</>,
-          <><B>The cost of the same trade on a centralised exchange.</B> The reference is a mid price with no size and no fees.</>,
+          <><B>Real fills.</B> Nothing here measures trades that actually happened: their prices, their failures, or what was lost to other traders.</>,
         ]} />
         <NextUpdate />
       </Section>

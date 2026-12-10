@@ -1,4 +1,4 @@
-import { getAddress, parseAbi } from 'viem';
+import { encodeAbiParameters, encodeFunctionData, getAddress, parseAbi } from 'viem';
 import type { ChainId, QuoteRow, VenueMeta } from '@shared';
 import { PAIRS, TOKENS, tokenKeyForDisplay } from '@shared';
 import { evmClient, type VenueAdapter, type AdapterContext } from './adapter.js';
@@ -35,13 +35,20 @@ interface UniV4Deployment {
    *  called directly here: the quoter carries the PoolKey to it. */
   poolManager: `0x${string}`;
   quoter: `0x${string}`;
+  /** the Universal Router — the transaction a user sends (it pulls the input
+   *  through Permit2); simulated for the gas. Checked on chain: its
+   *  poolManager() is the manager above (2026-12-04). */
+  universalRouter: `0x${string}`;
+  /** which ExactInputSingleParams the router was built with: later v4-periphery
+   *  releases added a `minHopPriceX36` word before the hook data. */
+  swapParams: 'v1' | 'minHopPrice';
 }
 
 /** Canonical Uniswap v4 deployments (developers.uniswap.org → deployments).
  *  Robinhood Chain uses NON-canonical addresses (fresh deploy, July 2026). */
 const DEPLOYMENTS: Partial<Record<ChainId, UniV4Deployment>> = {
-  arbitrum: { poolManager: '0x360E68faCcca8cA495c1B759Fd9EEe466db9FB32', quoter: '0x3972C00f7ed4885e145823eb7C655375d275A1C5' },
-  robinhood: { poolManager: '0x8366a39CC670B4001A1121B8F6A443A643e40951', quoter: '0x8Dc178eFB8111BB0973Dd9d722ebeFF267c98F94' },
+  arbitrum: { poolManager: '0x360E68faCcca8cA495c1B759Fd9EEe466db9FB32', quoter: '0x3972C00f7ed4885e145823eb7C655375d275A1C5', universalRouter: getAddress('0xa51afafe0263b40edaef0df8781ea9aa03e381a3'), swapParams: 'v1' },
+  robinhood: { poolManager: '0x8366a39CC670B4001A1121B8F6A443A643e40951', quoter: '0x8Dc178eFB8111BB0973Dd9d722ebeFF267c98F94', universalRouter: getAddress('0x8876789976decbfcbbbe364623c63652db8c0904'), swapParams: 'v1' },
 };
 
 /** standard v4 fee/tickSpacing combos (fee in pips) — mirrors the v3 tiers. */
@@ -57,6 +64,28 @@ const ZERO_ADDR = '0x0000000000000000000000000000000000000000' as const;
 /** per-side sanity band vs the pair reference — a "quote" thousands of bps out
  *  (drained pool / dust liquidity) is not a comparable execution. */
 const PER_SIDE_BAND_BPS = 2000;
+
+const universalRouterAbi = parseAbi(['function execute(bytes commands, bytes[] inputs, uint256 deadline) payable']);
+const POOL_KEY = { type: 'tuple', components: [{ name: 'currency0', type: 'address' }, { name: 'currency1', type: 'address' }, { name: 'fee', type: 'uint24' }, { name: 'tickSpacing', type: 'int24' }, { name: 'hooks', type: 'address' }] } as const;
+/** a deadline that never passes, the same size in calldata as a real one. */
+const FAR_DEADLINE = 0xffffffffn;
+
+/** calldata of a single-pool exact-input swap through the Universal Router:
+ *  command V4_SWAP (0x10) carrying the actions SWAP_EXACT_IN_SINGLE (0x06),
+ *  SETTLE_ALL (0x0c) and TAKE_ALL (0x0f) — pay the input, take the output to
+ *  the caller. */
+export function universalRouterSwap(
+  layout: 'v1' | 'minHopPrice', key: { currency0: `0x${string}`; currency1: `0x${string}`; fee: number; tickSpacing: number; hooks: `0x${string}` },
+  zeroForOne: boolean, amountIn: bigint, minOut: bigint,
+): `0x${string}` {
+  const swap = layout === 'v1'
+    ? encodeAbiParameters([{ type: 'tuple', components: [POOL_KEY, { type: 'bool' }, { type: 'uint128' }, { type: 'uint128' }, { type: 'bytes' }] }], [[key, zeroForOne, amountIn, minOut, '0x']])
+    : encodeAbiParameters([{ type: 'tuple', components: [POOL_KEY, { type: 'bool' }, { type: 'uint128' }, { type: 'uint128' }, { type: 'uint256' }, { type: 'bytes' }] }], [[key, zeroForOne, amountIn, minOut, 0n, '0x']]);
+  const cin = zeroForOne ? key.currency0 : key.currency1, cout = zeroForOne ? key.currency1 : key.currency0;
+  const pair = [{ type: 'address' }, { type: 'uint256' }] as const;
+  const v4 = encodeAbiParameters([{ type: 'bytes' }, { type: 'bytes[]' }], ['0x060c0f', [swap, encodeAbiParameters(pair, [cin, amountIn]), encodeAbiParameters(pair, [cout, minOut])]]);
+  return encodeFunctionData({ abi: universalRouterAbi, functionName: 'execute', args: ['0x10', [v4], FAR_DEADLINE] });
+}
 
 const quoterAbi = parseAbi([
   'struct PoolKey { address currency0; address currency1; uint24 fee; int24 tickSpacing; address hooks; }',
@@ -269,9 +298,16 @@ export function createUniswapV4Adapter(chain: ChainId): VenueAdapter {
         // zeroForOne = "input is currency0"; a native-keyed pool's input currency
         // is address(0), which the simulation pays in ETH rather than WETH.
         const zeroForOne = l.side === 'buy' ? !l.m.baseIs0 : l.m.baseIs0;
+        const tokenIn = zeroForOne ? l.m.key.currency0 : l.m.key.currency1;
+        const tokenOut = zeroForOne ? l.m.key.currency1 : l.m.key.currency0;
         ctx.swap?.({
           market: l.m.market, sizeUsd: l.size, side: l.side, quotedOut: amountOut,
-          leg: { kind: 'v4', manager: dep.poolManager, key: l.m.key, zeroForOne, amountIn: l.amountIn, tokenIn: zeroForOne ? l.m.key.currency0 : l.m.key.currency1 },
+          // the user's transaction: the Universal Router's V4_SWAP with a 0.5% slippage floor
+          leg: {
+            kind: 'tx', tokenIn, tokenOut, amountIn: l.amountIn, to: dep.universalRouter, pull: 'permit2',
+            data: universalRouterSwap(dep.swapParams, l.m.key, zeroForOne, l.amountIn, (amountOut * 995n) / 1000n),
+          },
+          fallback: { kind: 'v4', manager: dep.poolManager, key: l.m.key, zeroForOne, amountIn: l.amountIn, tokenIn },
         });
       }
       const rows = [...rowByKey.values()];

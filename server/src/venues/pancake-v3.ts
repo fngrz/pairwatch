@@ -1,8 +1,9 @@
-import { getAddress, parseAbi } from 'viem';
+import { encodeFunctionData, getAddress, parseAbi } from 'viem';
 import type { ChainId, QuoteRow, VenueMeta } from '@shared';
 import { PAIRS, TOKENS, tokenKeyForDisplay } from '@shared';
 import { evmClient, type VenueAdapter, type AdapterContext } from './adapter.js';
 import { createQuoteOutageReporter, legFailure } from './quote-health.js';
+import { SWAP_EXECUTOR } from '../chain/swap-executor.js';
 
 /**
  * PancakeSwap v3 adapter, parameterized by chain — a Uniswap v3 fork, same
@@ -21,13 +22,16 @@ import { createQuoteOutageReporter, legFailure } from './quote-health.js';
 interface PancakeV3Deployment {
   factory: `0x${string}`;
   quoterV2: `0x${string}`;
+  /** PancakeSwap's v3 SwapRouter — the transaction a user sends; simulated for
+   *  the gas. Checked on chain: its factory() is the factory above (2026-12-04). */
+  router: `0x${string}`;
 }
 
 /** PancakeSwap v3 deployments (docs.pancakeswap.finance → contracts). Pancake
  *  deploys via deterministic CREATE2, so the addresses match across chains. */
 const DEPLOYMENTS: Partial<Record<ChainId, PancakeV3Deployment>> = {
-  bsc: { factory: '0x0BFbCF9fa4f9C56B0F40a671Ad40E0805A091865', quoterV2: '0xB048Bbc1Ee6b733FFfCFb9e9CeF7375518e25997' },
-  arbitrum: { factory: '0x0BFbCF9fa4f9C56B0F40a671Ad40E0805A091865', quoterV2: '0xB048Bbc1Ee6b733FFfCFb9e9CeF7375518e25997' },
+  bsc: { factory: '0x0BFbCF9fa4f9C56B0F40a671Ad40E0805A091865', quoterV2: '0xB048Bbc1Ee6b733FFfCFb9e9CeF7375518e25997', router: '0x1b81D678ffb9C0263b24A97847620C99d213eB14' },
+  arbitrum: { factory: '0x0BFbCF9fa4f9C56B0F40a671Ad40E0805A091865', quoterV2: '0xB048Bbc1Ee6b733FFfCFb9e9CeF7375518e25997', router: '0x1b81D678ffb9C0263b24A97847620C99d213eB14' },
 };
 
 /** Pancake v3 fee tiers (pips) — 2500 where Uniswap has 3000. */
@@ -43,6 +47,12 @@ const factoryAbi = parseAbi([
 const poolAbi = parseAbi([
   'function liquidity() view returns (uint128)',
 ]);
+const routerAbi = parseAbi([
+  'struct ExactInputSingleParams { address tokenIn; address tokenOut; uint24 fee; address recipient; uint256 deadline; uint256 amountIn; uint256 amountOutMinimum; uint160 sqrtPriceLimitX96; }',
+  'function exactInputSingle(ExactInputSingleParams params) payable returns (uint256 amountOut)',
+]);
+/** a deadline that never passes, the same size in calldata as a real one. */
+const FAR_DEADLINE = 0xffffffffn;
 const quoterAbi = parseAbi([
   'struct QuoteExactInputSingleParams { address tokenIn; address tokenOut; uint256 amountIn; uint24 fee; uint160 sqrtPriceLimitX96; }',
   'function quoteExactInputSingle(QuoteExactInputSingleParams params) returns (uint256 amountOut, uint160 sqrtPriceX96After, uint32 initializedTicksCrossed, uint256 gasEstimate)',
@@ -257,9 +267,16 @@ export function createPancakeV3Adapter(chain: ChainId): VenueAdapter {
         if (l.side === 'buy') { row.askBps = bps; row.askPx = px; row.gasAsk = Number(gasEstimate); }
         else { row.bidBps = bps; row.bidPx = px; row.gasBid = Number(gasEstimate); }
         // the pool is a Uniswap-v3 fork: the executor's v3 path swaps against it directly
+        const tokenIn = l.side === 'buy' ? l.m.quote.addr : l.m.base.addr;
+        const tokenOut = l.side === 'buy' ? l.m.base.addr : l.m.quote.addr;
         ctx.swap?.({
           market: l.m.market, sizeUsd: l.size, side: l.side, quotedOut: amountOut,
-          leg: { kind: 'v3', pool: l.m.pool, amountIn: l.amountIn, tokenIn: l.side === 'buy' ? l.m.quote.addr : l.m.base.addr, tokenOut: l.side === 'buy' ? l.m.base.addr : l.m.quote.addr },
+          // the user's transaction: SwapRouter.exactInputSingle with a 0.5% slippage floor
+          leg: {
+            kind: 'tx', tokenIn, tokenOut, amountIn: l.amountIn, to: dep.router,
+            data: encodeFunctionData({ abi: routerAbi, functionName: 'exactInputSingle', args: [{ tokenIn, tokenOut, fee: l.m.fee, recipient: SWAP_EXECUTOR, deadline: FAR_DEADLINE, amountIn: l.amountIn, amountOutMinimum: (amountOut * 995n) / 1000n, sqrtPriceLimitX96: 0n }] }),
+          },
+          fallback: { kind: 'v3', pool: l.m.pool, amountIn: l.amountIn, tokenIn, tokenOut },
         });
       }
       const rows = [...rowByKey.values()];

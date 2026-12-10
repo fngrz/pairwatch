@@ -1,8 +1,9 @@
-import { getAddress, parseAbi } from 'viem';
+import { encodeFunctionData, getAddress, parseAbi } from 'viem';
 import type { ChainId, QuoteRow, VenueMeta } from '@shared';
 import { PAIRS, TOKENS, tokenKeyForDisplay } from '@shared';
 import { evmClient, type VenueAdapter, type AdapterContext } from './adapter.js';
 import { createQuoteOutageReporter, legFailure } from './quote-health.js';
+import { SWAP_EXECUTOR } from '../chain/swap-executor.js';
 
 /**
  * Uniswap v3 adapter, parameterized by chain — the first multi-chain venue and
@@ -22,15 +23,18 @@ import { createQuoteOutageReporter, legFailure } from './quote-health.js';
 interface UniV3Deployment {
   factory: `0x${string}`;
   quoterV2: `0x${string}`;
+  /** SwapRouter02 — the transaction a user sends; simulated for the gas. Each
+   *  was checked on chain: its factory() is the factory above (2026-12-04). */
+  router: `0x${string}`;
 }
 
 /** Canonical Uniswap v3 deployments (developers.uniswap.org → deployments).
  *  Robinhood Chain uses NON-canonical addresses (fresh deploy, July 2026). */
 const DEPLOYMENTS: Partial<Record<ChainId, UniV3Deployment>> = {
-  arbitrum: { factory: '0x1F98431c8aD98523631AE4a59f267346ea31F984', quoterV2: '0x61fFE014bA17989E743c5F6cB21bF9697530B21e' },
-  base: { factory: '0x33128a8fC17869897dcE68Ed026d694621f6FDfD', quoterV2: '0x3d4e44Eb1374240CE5F1B871ab261CD16335B76a' },
-  bsc: { factory: '0xdB1d10011AD0Ff90774D0C6Bb92e5C5c8b4461F7', quoterV2: '0x78D78E420Da98ad378D7799bE8f4AF69033EB077' },
-  robinhood: { factory: '0x1f7d7550b1b028f7571e69a784071f0205fd2efa', quoterV2: '0x33e885ed0ec9bf04ecfb19341582aadcb4c8a9e7' },
+  arbitrum: { factory: '0x1F98431c8aD98523631AE4a59f267346ea31F984', quoterV2: '0x61fFE014bA17989E743c5F6cB21bF9697530B21e', router: '0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45' },
+  base: { factory: '0x33128a8fC17869897dcE68Ed026d694621f6FDfD', quoterV2: '0x3d4e44Eb1374240CE5F1B871ab261CD16335B76a', router: '0x2626664c2603336E57B271c5C0b26F421741e481' },
+  bsc: { factory: '0xdB1d10011AD0Ff90774D0C6Bb92e5C5c8b4461F7', quoterV2: '0x78D78E420Da98ad378D7799bE8f4AF69033EB077', router: '0xB971eF87ede563556b2ED4b1C0b0019111Dd85d2' },
+  robinhood: { factory: '0x1f7d7550b1b028f7571e69a784071f0205fd2efa', quoterV2: '0x33e885ed0ec9bf04ecfb19341582aadcb4c8a9e7', router: '0xCaf681a66D020601342297493863E78C959E5cb2' },
 };
 
 /** standard v3 fee tiers (pips). */
@@ -45,6 +49,10 @@ const factoryAbi = parseAbi([
 ]);
 const poolAbi = parseAbi([
   'function liquidity() view returns (uint128)',
+]);
+const routerAbi = parseAbi([
+  'struct ExactInputSingleParams { address tokenIn; address tokenOut; uint24 fee; address recipient; uint256 amountIn; uint256 amountOutMinimum; uint160 sqrtPriceLimitX96; }',
+  'function exactInputSingle(ExactInputSingleParams params) payable returns (uint256 amountOut)',
 ]);
 const quoterAbi = parseAbi([
   'struct QuoteExactInputSingleParams { address tokenIn; address tokenOut; uint256 amountIn; uint24 fee; uint160 sqrtPriceLimitX96; }',
@@ -262,9 +270,16 @@ export function createUniswapV3Adapter(chain: ChainId): VenueAdapter {
         }
         if (l.side === 'buy') { row.askBps = bps; row.askPx = px; row.gasAsk = Number(gasEstimate); }
         else { row.bidBps = bps; row.bidPx = px; row.gasBid = Number(gasEstimate); }
+        const tokenIn = l.side === 'buy' ? l.m.quote.addr : l.m.base.addr;
+        const tokenOut = l.side === 'buy' ? l.m.base.addr : l.m.quote.addr;
         ctx.swap?.({
           market: l.m.market, sizeUsd: l.size, side: l.side, quotedOut: amountOut,
-          leg: { kind: 'v3', pool: l.m.pool, amountIn: l.amountIn, tokenIn: l.side === 'buy' ? l.m.quote.addr : l.m.base.addr, tokenOut: l.side === 'buy' ? l.m.base.addr : l.m.quote.addr },
+          // the user's transaction: SwapRouter02.exactInputSingle with a 0.5% slippage floor
+          leg: {
+            kind: 'tx', tokenIn, tokenOut, amountIn: l.amountIn, to: dep.router,
+            data: encodeFunctionData({ abi: routerAbi, functionName: 'exactInputSingle', args: [{ tokenIn, tokenOut, fee: l.m.fee, recipient: SWAP_EXECUTOR, amountIn: l.amountIn, amountOutMinimum: (amountOut * 995n) / 1000n, sqrtPriceLimitX96: 0n }] }),
+          },
+          fallback: { kind: 'v3', pool: l.m.pool, amountIn: l.amountIn, tokenIn, tokenOut },
         });
       }
       const rows = [...rowByKey.values()];

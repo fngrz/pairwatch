@@ -11,7 +11,8 @@ import { UsdPricer } from '../pricer.js';
 import { NoteBuffer, scrubNote } from '../notes.js';
 import { simDivergenceBps, toSnapshotRows } from '../collector/rows.js';
 import { simulateSwaps, type SwapSimResult } from '../chain/swap-sim.js';
-import { readGasPricing, type GasPricing } from '../chain/gas.js';
+import { collectCex } from '../cex-depth.js';
+import { readGasPricing, readTxDataCosts, type GasPricing, type TxDataCost } from '../chain/gas.js';
 import { readSolanaSwapFee } from '../chain/solana-fee.js';
 import { annotateCex } from '../util.js';
 import { ADAPTERS, REFERENCES, venueMeta, validateRegistry } from '../venues/registry.js';
@@ -335,15 +336,44 @@ export class LiveDataSource extends BaseSource {
   private async simulateChain(
     client: import('viem').PublicClient, deadlineAt: number,
     work: readonly { a: VenueAdapter; swaps: readonly SwapIntent[] }[],
+    chain: ChainId, gas: GasPricing | undefined,
   ): Promise<Map<VenueAdapter, Map<string, SwapSimResult>>> {
     const out = new Map<VenueAdapter, Map<string, SwapSimResult>>();
     const flat = work.flatMap((w) => w.swaps.map((s) => ({ a: w.a, s })));
     if (!flat.length) return out;
     let results: SwapSimResult[];
+    /** legs whose router transaction would not run and were measured pool-direct instead. */
+    const fellBack = new Map<VenueAdapter, { n: number; why: string }>();
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       results = await Promise.race([
-        simulateSwaps(client, flat.map((f) => f.s.leg)),
+        (async () => {
+          const first = await simulateSwaps(client, flat.map((f) => f.s.leg));
+          // a router leg that failed: the pool-direct swap behind it still
+          // gives a measured (router-less) gas figure
+          const retry = first.flatMap((r, i) => ('failure' in r && flat[i].s.fallback ? [i] : []));
+          if (retry.length) {
+            const second = await simulateSwaps(client, retry.map((i) => flat[i].s.fallback!));
+            retry.forEach((i, k) => {
+              if ('failure' in second[k]) return;
+              const f = fellBack.get(flat[i].a) ?? { n: 0, why: (first[i] as { failure: string }).failure };
+              fellBack.set(flat[i].a, { n: f.n + 1, why: f.why });
+              first[i] = second[k];
+            });
+          }
+          // what each simulated transaction's own data costs
+          const withTx = first.flatMap((r, i) => ('tx' in r && r.tx ? [{ i, tx: r.tx }] : []));
+          if (gas && withTx.length) {
+            const costs = await readTxDataCosts(client, chain, gas, withTx.map((w) => w.tx)).catch(() => null);
+            let missed = 0;
+            withTx.forEach((w, k) => {
+              const c = costs?.[k];
+              if (c) (first[w.i] as { txCost?: TxDataCost }).txCost = c; else missed++;
+            });
+            if (missed) this.noteOnce('venue.api.degraded', `[${chain}] the data cost of ${missed} of ${withTx.length} swap transactions could not be read — those rows carry the chain's representative figure`);
+          }
+          return first;
+        })(),
         new Promise<never>((_, rej) => { timer = setTimeout(() => rej(new Error('tick time limit reached')), Math.max(0, deadlineAt - Date.now())); }),
       ]);
     } catch (e) {
@@ -370,6 +400,8 @@ export class LiveDataSource extends BaseSource {
       out.set(a, map);
       // the quoter and the executed swap should agree to rounding — a gap is
       // reported, never hidden (and its end is announced, never silent).
+      const fb = fellBack.get(a);
+      if (fb) this.noteOnce('venue.sim.unavailable', venue.name + ': the router transaction of ' + fb.n + ' of ' + mine.length + ' legs could not be simulated (' + fb.why + ") — their gas is the pool-direct swap, without the router's share", venue.id);
       if (failure) this.noteOnce('venue.sim.unavailable', venue.name + ': some legs could not be simulated (' + failure + ") — their gas falls back to the quoter's estimate", venue.id);
       if (worst && Math.abs(worst.bps) > SIM_DIVERGENCE_BPS) {
         if (!this.simDiverging.has(venue.id)) {
@@ -423,11 +455,14 @@ export class LiveDataSource extends BaseSource {
     const chainIds = [...new Set(ADAPTERS.map((a) => a.chain))];
     // backstop: whatever a chain awaits, it answers by the tick's limit (+ a
     // grace period for the simulations and row building) or is recorded down.
+    // the same trade on a centralised exchange: every order book walked now,
+    // beside the chains (it shares nothing with them and never holds them up)
+    const cex = collectCex(config.sizesUsd).catch(() => []);
     const results = await Promise.all(chainIds.map((id) =>
       within(this.collectChain(id, tickTs, deadlineAt), Math.max(0, deadlineAt - Date.now()) + 60_000, `${id} collection`)
         .catch((e) => this.chainFailed(id, `no answer from the chain before the tick time limit (${briefError(e)})`))));
     this.noteReferenceHealth(results.map((r) => r.chain));
-    return { refReadAt, chains: results.map((r) => r.chain), rows: results.flatMap((r) => r.rows) };
+    return { refReadAt, chains: results.map((r) => r.chain), rows: results.flatMap((r) => r.rows), bench: await cex };
   }
 
   /** every expected row of a chain, failed for one shared reason. */
@@ -570,13 +605,13 @@ export class LiveDataSource extends BaseSource {
     }));
 
     // the real swap behind every quoted leg, at the same pinned block
-    const sims = evm ? await this.simulateChain(pinClient(evm.client, blockNumber), deadlineAt, quoted) : new Map<VenueAdapter, Map<string, SwapSimResult>>();
+    const sims = evm ? await this.simulateChain(pinClient(evm.client, blockNumber), deadlineAt, quoted, id, gas) : new Map<VenueAdapter, Map<string, SwapSimResult>>();
 
     const perAdapter = quoted.map(({ a, rows, misses, error }) => {
       const pinned = evm && (a.method ?? 'quoter') === 'quoter' ? Number(blockNumber) : null;
       return a.venues().flatMap((venue) => toSnapshotRows({
         venue, chain: id, method: a.method ?? 'quoter', markets, sizes,
-        rows: rows.filter((r) => r.venueId === venue.id), misses, error,
+        rows: rows.filter((r) => r.venueId === venue.id), misses: misses.filter((m) => !m.venueId || m.venueId === venue.id), error,
         darkReason: this.darkReason(venue.id), mids, blockNumber: pinned,
         ...((a.method ?? 'quoter') === 'api_quote' ? { midAt } : {}),
         gas, sims: sims.get(a), ...(flatGasUsd !== undefined && flatGasUsd > 0 ? { flatGasUsd } : {}),

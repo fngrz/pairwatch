@@ -15,9 +15,10 @@ import { SWAP_EXECUTOR } from '../chain/swap-executor.js';
  *    the size exceeds what the pool will fill (unlike `tryQuery`, which
  *    ignores capacity), so a revert at a size IS "does not fill this size".
  *    Probed 2026-11-30: it answers an arbitrary caller on every chain below.
- *  - swap (for the simulation): the pool reads its own balance, so the input
- *    is TRANSFERRED to it and then `swap(from, to, amount, minOut, to, rebate)`
- *    is called — the executor's generic `call` leg.
+ *  - swap (for the simulation): WooRouterV2's `swap`, the transaction a user
+ *    sends. The fallback is the pool itself: it reads its own balance, so the
+ *    input is TRANSFERRED to it and then `swap(from, to, amount, minOut, to,
+ *    rebate)` is called — the executor's generic `call` leg.
  *
  * What this number is, and is not: the pool's price for an unprivileged caller
  * at one block. WooPP can gate callers and cap gas price on the swap path; if
@@ -27,6 +28,12 @@ import { SWAP_EXECUTOR } from '../chain/swap-executor.js';
 
 /** the WooPP v2 pool: one deterministic address on every chain it is deployed on. */
 const POOL = getAddress('0x5520385bfcf07ec87c4c53a7d8d65595dff69fa4');
+/** WooRouterV2 — the transaction a user sends; simulated for the gas. Checked
+ *  on chain: its wooPool() is POOL on all four chains (2026-12-04). */
+const ROUTER = getAddress('0x4c4af8dbc524681930a27b2f1af5bcc8062e6fb7');
+const routerAbi = parseAbi([
+  'function swap(address fromToken, address toToken, uint256 fromAmount, uint256 minToAmount, address to, address rebateTo) payable returns (uint256 realToAmount)',
+]);
 const CHAINS: ChainId[] = ['arbitrum', 'robinhood', 'bsc', 'base'];
 
 const PER_SIDE_BAND_BPS = 2000;
@@ -149,7 +156,12 @@ export function createWooFiAdapter(chain: ChainId): VenueAdapter {
         if (l.side === 'buy') { row.askBps = bps; row.askPx = px; } else { row.bidBps = bps; row.bidPx = px; }
         ctx.swap?.({
           market: l.m.market, sizeUsd: l.size, side: l.side, quotedOut: amountOut,
+          // the user's transaction: WooRouterV2.swap with a 0.5% slippage floor
           leg: {
+            kind: 'tx', tokenIn: tin.addr, tokenOut: tout.addr, amountIn: l.amountIn, to: ROUTER,
+            data: encodeFunctionData({ abi: routerAbi, functionName: 'swap', args: [tin.addr, tout.addr, l.amountIn, (amountOut * 995n) / 1000n, SWAP_EXECUTOR, SWAP_EXECUTOR] }),
+          },
+          fallback: {
             kind: 'call', tokenIn: tin.addr, tokenOut: tout.addr, amountIn: l.amountIn,
             fund: POOL, approve: false, target: POOL,
             data: encodeFunctionData({ abi: poolAbi, functionName: 'swap', args: [tin.addr, tout.addr, l.amountIn, 0n, SWAP_EXECUTOR, '0x0000000000000000000000000000000000000000'] }),

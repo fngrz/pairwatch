@@ -62,6 +62,19 @@ export function simDivergenceBps(quotedOut: bigint, simOut: bigint): number {
   return Number(((quotedOut - simOut) * 100_000_000n) / quotedOut) / 10_000;
 }
 
+/**
+ * A quote-vs-simulation gap with the market's own movement taken out. Between
+ * the quote and the simulation the pair's reference moved from `midAtQuote`
+ * to `midAtSim`; a price that ROSE makes a buy return less (a gap that is not
+ * the router's doing) and a sell return more, so the move is subtracted from
+ * a buy's gap and added to a sell's. null when either reference is missing.
+ */
+export function netOfReference(side: Side, gapBps: number, midAtQuote: number, midAtSim: number): number | null {
+  if (!(midAtQuote > 0) || !(midAtSim > 0)) return null;
+  const moveBps = (midAtSim / midAtQuote - 1) * 1e4;
+  return side === 'buy' ? gapBps - moveBps : gapBps + moveBps;
+}
+
 export function toSnapshotRows(o: VenueOutcome): SnapshotQuote[] {
   const rowBy = new Map<string, QuoteRow>();
   for (const r of o.rows) rowBy.set(`${r.market}|${r.sizeUsd}`, r);
@@ -83,6 +96,7 @@ export function toSnapshotRows(o: VenueOutcome): SnapshotQuote[] {
           px: null, refMid: mid > 0 ? mid : null, costBps: null, filledFull: null, feeBps: null,
           gasUsed: null, gasUsd: null, gasBps: null, blockNumber: o.blockNumber,
           method: o.method, status: 'no_quote', reason: null,
+          ...(o.venue.role === 'baseline' ? { role: 'baseline' as const } : {}),
         };
         const px = row ? (side === 'buy' ? row.askPx : row.bidPx) : 0;
         const miss = missBy.get(`${market}|${sizeUsd}|${side}`);
@@ -98,13 +112,27 @@ export function toSnapshotRows(o: VenueOutcome): SnapshotQuote[] {
           base.feeBps = row.feeBps;
           const route = side === 'buy' ? row.routeAsk : row.routeBid;
           if (route?.length) base.route = route;
+          const verify = side === 'buy' ? row.verifyAskBps : row.verifyBidBps;
+          if (verify !== undefined) {
+            base.verifyBps = verify;
+            const quoteTs = side === 'buy' ? row.verifyAskQuoteTs : row.verifyBidQuoteTs;
+            const delay = side === 'buy' ? row.verifyAskDelayMs : row.verifyBidDelayMs;
+            if (quoteTs !== undefined && delay !== undefined) {
+              base.verifyDelayMs = Math.round(delay);
+              const net = netOfReference(side, verify, o.midAt?.(market, quoteTs) ?? 0, o.midAt?.(market, quoteTs + delay) ?? 0);
+              if (net !== null) base.verifyNetBps = net;
+            }
+          }
+          // a filled row carries a reason only for this: its transaction did not simulate
+          const verifyNote = side === 'buy' ? row.verifyAskNote : row.verifyBidNote;
+          if (verifyNote) base.reason = verifyNote;
           const sim = o.sims?.get(`${market}|${sizeUsd}|${side}`);
           const simGas = sim && 'gas' in sim ? sim.gas : undefined;
           if (simGas !== undefined) base.method = 'swap_sim';
           // execution gas: the simulated swap, else the quoter's own estimate
           const execGas = simGas ?? (side === 'buy' ? row.gasAsk : row.gasBid);
           if (o.gas && execGas !== undefined && o.gas.nativeUsd > 0) {
-            const g = gasUsdOf(o.gas, execGas);
+            const g = gasUsdOf(o.gas, execGas, sim && 'gas' in sim ? sim.txCost : undefined);
             base.gasUsed = g.gasUsed;
             base.gasUsd = g.gasUsd;
           } else if (o.flatGasUsd !== undefined) {

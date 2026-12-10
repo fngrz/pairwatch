@@ -22,7 +22,9 @@ import type { AdapterContext } from './adapter.js';
  */
 
 /** one simulated execution: the realized output, or why there wasn't one. */
-export type SimOutcome = { out: bigint } | { failure: string };
+/** `infra` = the simulation could not run at all (the node refused it) —
+ *  nothing was learned about the swap. */
+export type SimOutcome = { out: bigint } | { failure: string; infra?: boolean };
 
 /** (quoted − simulated) / quoted in bps, to 0.01bps. Positive = shortfall. */
 export function divergenceBps(quotedOut: bigint, simOut: bigint): number {

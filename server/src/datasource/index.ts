@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import type { DataSourceMode, MarketState, NoteCode, QuoteSnapshot, SnapshotQuote, StreamMessage, TickChain } from '@shared';
+import type { BenchQuote, DataSourceMode, MarketState, NoteCode, QuoteSnapshot, SnapshotQuote, StreamMessage, TickChain } from '@shared';
 
 /** What one snapshot tick captured — stored verbatim by the collector. */
 export interface TickCapture {
@@ -7,6 +7,8 @@ export interface TickCapture {
   refReadAt: number;
   chains: TickChain[];
   rows: SnapshotQuote[];
+  /** comparison rows that are not venues: centralised-exchange order books. */
+  bench?: Omit<BenchQuote, 'tickTs'>[];
 }
 
 /**

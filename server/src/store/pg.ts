@@ -2,7 +2,7 @@ import pg from 'pg';
 import { readdirSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
-import type { ChainId, SnapshotQuote, TickChain, TickInfo } from '@shared';
+import type { BenchQuote, ChainId, SnapshotQuote, TickChain, TickInfo } from '@shared';
 import type { HistoryRow, SnapshotStore, TickWrite } from './index.js';
 
 /**
@@ -57,10 +57,14 @@ function quoteRow(r: any): SnapshotQuote {
     gasUsed: num(r.gas_used), gasUsd: num(r.gas_usd), gasBps: num(r.gas_bps), blockNumber: num(r.block_number),
     method: r.method, status: r.status, reason: r.reason,
     ...(r.route ? { route: r.route } : {}),
+    ...(r.role && r.role !== 'venue' ? { role: r.role } : {}),
+    ...(r.verify_bps != null ? { verifyBps: Number(r.verify_bps) } : {}),
+    ...(r.verify_delay_ms != null ? { verifyDelayMs: Number(r.verify_delay_ms) } : {}),
+    ...(r.verify_net_bps != null ? { verifyNetBps: Number(r.verify_net_bps) } : {}),
   };
 }
 
-const QUOTE_COLS = 'tick_ts, chain, venue_id, venue_kind, market, size_usd, side, px, ref_mid, cost_bps, filled_full, fee_bps, gas_used, gas_usd, gas_bps, block_number, method, status, reason, route';
+const QUOTE_COLS = 'tick_ts, chain, venue_id, venue_kind, market, size_usd, side, px, ref_mid, cost_bps, filled_full, fee_bps, gas_used, gas_usd, gas_bps, block_number, method, status, reason, route, role, verify_bps, verify_delay_ms, verify_net_bps';
 
 export class PgStore implements SnapshotStore {
   private pool: pg.Pool;
@@ -102,19 +106,23 @@ export class PgStore implements SnapshotStore {
           [iso(t.tickTs), c.chain, c.blockNumber, iso(c.blockTs), c.status, c.reason, c.rpcCalls, iso(c.refTs ?? null), c.refs ? JSON.stringify(c.refs) : null],
         );
       }
-      if (t.rows.length) {
-        const col = <K extends keyof SnapshotQuote>(k: K) => t.rows.map((r) => r[k]);
+      // comparison rows share the table; `role` keeps them out of every venue read
+      const all: SnapshotQuote[] = [...t.rows, ...((t.bench ?? []) as unknown as SnapshotQuote[])];
+      if (all.length) {
+        const col = <K extends keyof SnapshotQuote>(k: K) => all.map((r) => r[k]);
         await client.query(
           `insert into quotes (${QUOTE_COLS})
            select $1::timestamptz, * from unnest(
              $2::text[], $3::text[], $4::text[], $5::text[], $6::numeric[], $7::text[], $8::numeric[], $9::numeric[],
              $10::numeric[], $11::boolean[], $12::numeric[], $13::bigint[], $14::numeric[], $15::numeric[], $16::bigint[],
-             $17::text[], $18::text[], $19::text[], $20::jsonb[])`,
+             $17::text[], $18::text[], $19::text[], $20::jsonb[], $21::text[], $22::numeric[], $23::integer[], $24::numeric[])`,
           [
             iso(t.tickTs), col('chain'), col('venueId'), col('venueKind'), col('market'), col('sizeUsd'), col('side'),
             col('px'), col('refMid'), col('costBps'), col('filledFull'), col('feeBps'), col('gasUsed'), col('gasUsd'),
             col('gasBps'), col('blockNumber'), col('method'), col('status'), col('reason'),
-            t.rows.map((r) => (r.route?.length ? JSON.stringify(r.route) : null)),
+            all.map((r) => (r.route?.length ? JSON.stringify(r.route) : null)),
+            all.map((r) => r.role ?? 'venue'), all.map((r) => r.verifyBps ?? null),
+            all.map((r) => r.verifyDelayMs ?? null), all.map((r) => r.verifyNetBps ?? null),
           ],
         );
       }
@@ -161,15 +169,24 @@ export class PgStore implements SnapshotStore {
 
   async rows(tickTs: number, markets?: readonly string[]): Promise<SnapshotQuote[]> {
     const r = markets
-      ? await this.pool.query(`select ${QUOTE_COLS} from quotes where tick_ts = $1 and market = any($2)`, [iso(tickTs), markets])
-      : await this.pool.query(`select ${QUOTE_COLS} from quotes where tick_ts = $1`, [iso(tickTs)]);
+      ? await this.pool.query(`select ${QUOTE_COLS} from quotes where tick_ts = $1 and role = 'venue' and market = any($2)`, [iso(tickTs), markets])
+      : await this.pool.query(`select ${QUOTE_COLS} from quotes where tick_ts = $1 and role = 'venue'`, [iso(tickTs)]);
     return r.rows.map(quoteRow);
+  }
+
+  async bench(from: number, to: number): Promise<BenchQuote[]> {
+    const r = await this.pool.query(
+      `select q.* from quotes q join ticks t using (tick_ts)
+       where t.complete and q.role <> 'venue' and q.tick_ts between $1 and $2 order by q.tick_ts`,
+      [iso(from), iso(to)],
+    );
+    return r.rows.map((row: any) => ({ ...quoteRow(row), tickTs: ms(row.tick_ts)! }) as BenchQuote);
   }
 
   async history(markets: readonly string[], sizeUsd: number | null, from: number, to: number): Promise<HistoryRow[]> {
     const r = await this.pool.query(
       `select q.* from quotes q join ticks t using (tick_ts)
-       where t.complete and q.market = any($1) and ($2::numeric is null or q.size_usd = $2) and q.tick_ts between $3 and $4
+       where t.complete and q.role = 'venue' and q.market = any($1) and ($2::numeric is null or q.size_usd = $2) and q.tick_ts between $3 and $4
        order by q.tick_ts`,
       [markets, sizeUsd, iso(from), iso(to)],
     );

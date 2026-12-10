@@ -1,4 +1,5 @@
 import type { ChainId, RouteShare } from '@shared';
+import { KYBERSWAP_PROPAMMS, NEVER_ROUTE } from './propamm.js';
 import { fetchJson, isFailure, mergeShares, type AggregatorRoute, type AggregatorSource, type BuiltTx, type Hex, type RouteFailure, type RouteRequest } from './source.js';
 
 /**
@@ -42,6 +43,8 @@ export const kyberswap: AggregatorSource = {
   minSpacingMs: 400,
   txReturnsAmountOut: true, // MetaAggregationRouterV2.swap → (returnAmount, gasUsed)
   unavailable: () => null,
+  propAmms: KYBERSWAP_PROPAMMS,
+  neverRoute: NEVER_ROUTE.kyberswap,
 
   async route(req: RouteRequest): Promise<AggregatorRoute | RouteFailure> {
     const slug = CHAINS[req.chain];
@@ -50,6 +53,7 @@ export const kyberswap: AggregatorSource = {
     url.searchParams.set('tokenIn', req.tokenIn);
     url.searchParams.set('tokenOut', req.tokenOut);
     url.searchParams.set('amountIn', req.amountIn.toString());
+    if (req.exclude?.length) url.searchParams.set('excludedSources', req.exclude.join(','));
     const res = await fetchJson(url, { headers: HEADERS }, 'KyberSwap');
     if (isFailure(res)) {
       // a 4xx carrying Kyber's own error body is "no route", not an outage

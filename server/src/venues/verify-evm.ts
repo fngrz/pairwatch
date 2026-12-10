@@ -74,6 +74,11 @@ export function findBalanceSlotByAccessList(client: PublicClient, token: Address
   return findSlot(client, token, 'balanceOf', [owner]);
 }
 
+/** the allowance slot of (owner → spender) on `token`, the same way. */
+export function findAllowanceSlotByAccessList(client: PublicClient, token: Address, owner: Address, spender: Address): Promise<Hex | null> {
+  return findSlot(client, token, 'allowance', [owner, spender]);
+}
+
 export interface Erc20Slots { balance: Hex; allowance: Hex }
 
 /** balance + allowance slots for (owner → spender) on `token`, or null when

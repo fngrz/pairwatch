@@ -223,8 +223,7 @@ export function createMetricAdapter(chain: ChainId): VenueAdapter {
         ctx.swap?.({
           market: l.m.market, sizeUsd: l.size, side: l.side, quotedOut: best.out,
           leg: {
-            kind: 'call', tokenIn: l.tin.addr, tokenOut: l.tout.addr, amountIn: l.amountIn,
-            fund: ROUTER, approve: true, target: ROUTER,
+            kind: 'tx', tokenIn: l.tin.addr, tokenOut: l.tout.addr, amountIn: l.amountIn, to: ROUTER,
             data: encodeFunctionData({ abi: routerAbi, functionName: 'exactInputSingle', args: [{
               pool: best.pool.pool, tokenIn: l.tin.addr, tokenOut: l.tout.addr, zeroForOne: dir(l, best.pool), amountIn: l.amountIn,
               amountOutMinimum: 0n, recipient: SWAP_EXECUTOR, deadline: 2n ** 255n, priceLimitX64: noLimit(dir(l, best.pool)), extensionData: '0x',

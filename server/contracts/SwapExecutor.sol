@@ -129,6 +129,29 @@ contract SwapExecutor {
         revert Result(_balance(tokenOut) - before, used);
     }
 
+    // ── The transaction a user would send (a venue's router) ──
+    //
+    // Nothing is prepared in-call: the input balance AND the allowance the
+    // router pulls through are state overrides, so the measured call touches
+    // every account and slot cold, as a user's transaction would. `tokenOut`
+    // is the zero address for native output.
+
+    function simTx(address tokenOut, address target, uint256 value, bytes calldata data)
+        external returns (uint256 amountOut, uint256 gasUsed)
+    {
+        try this.runTx(tokenOut, target, value, data) {} catch (bytes memory r) { return _result(r); }
+    }
+
+    function runTx(address tokenOut, address target, uint256 value, bytes calldata data) external {
+        uint256 before = tokenOut == address(0) ? address(this).balance : _balance(tokenOut);
+        uint256 g = gasleft();
+        (bool ok, bytes memory ret) = target.call{value: value}(data);
+        uint256 used = g - gasleft();
+        if (!ok) { assembly { revert(add(ret, 32), mload(ret)) } }
+        uint256 nowBal = tokenOut == address(0) ? address(this).balance : _balance(tokenOut);
+        revert Result(nowBal - before, used);
+    }
+
     receive() external payable {}
 
     // ── internals ──

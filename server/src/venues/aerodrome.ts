@@ -1,8 +1,9 @@
-import { getAddress, parseAbi } from 'viem';
+import { encodeFunctionData, getAddress, parseAbi } from 'viem';
 import type { QuoteRow, VenueMeta } from '@shared';
 import { PAIRS, TOKENS, tokenKeyForDisplay } from '@shared';
 import { evmClient, type VenueAdapter, type AdapterContext } from './adapter.js';
 import { createQuoteOutageReporter, legFailure } from './quote-health.js';
+import { SWAP_EXECUTOR } from '../chain/swap-executor.js';
 
 /**
  * Aerodrome Slipstream adapter (Base) — the third v3-style CLMM, cut from the
@@ -27,6 +28,11 @@ import { createQuoteOutageReporter, legFailure } from './quote-health.js';
 /** Aerodrome Slipstream deployment on Base (github.com/aerodrome-finance/slipstream). */
 const FACTORY = '0x5e7BB104d84c7CB9B682AaC2F3d509f5F406809A' as const;
 const QUOTER = '0x254cF9E1E6e233aa1AC962CB9B05b2cfeAaE15b0' as const;
+/** the Slipstream SwapRouter — the transaction a user sends; simulated for the
+ *  gas. Checked on chain: its factory() is FACTORY (2026-12-04). */
+const ROUTER = '0xBE6D8f0d05cC4be24d5167a3eF062215bE6D18a5' as const;
+/** a deadline that never passes, the same size in calldata as a real one. */
+const FAR_DEADLINE = 0xffffffffn;
 
 /** standard Slipstream tick spacings (the pool key, analogous to v3 fee tiers). */
 const TICK_SPACINGS = [1, 50, 100, 200, 2000] as const;
@@ -41,6 +47,10 @@ const factoryAbi = parseAbi([
 const poolAbi = parseAbi([
   'function liquidity() view returns (uint128)',
   'function fee() view returns (uint24)',
+]);
+const routerAbi = parseAbi([
+  'struct ExactInputSingleParams { address tokenIn; address tokenOut; int24 tickSpacing; address recipient; uint256 deadline; uint256 amountIn; uint256 amountOutMinimum; uint160 sqrtPriceLimitX96; }',
+  'function exactInputSingle(ExactInputSingleParams params) payable returns (uint256 amountOut)',
 ]);
 const quoterAbi = parseAbi([
   'struct QuoteExactInputSingleParams { address tokenIn; address tokenOut; uint256 amountIn; int24 tickSpacing; uint160 sqrtPriceLimitX96; }',
@@ -231,9 +241,16 @@ export function createAerodromeAdapter(): VenueAdapter {
         }
         if (l.side === 'buy') { row.askBps = bps; row.askPx = px; row.gasAsk = Number(gasEstimate); }
         else { row.bidBps = bps; row.bidPx = px; row.gasBid = Number(gasEstimate); }
+        const tokenIn = l.side === 'buy' ? l.m.quote.addr : l.m.base.addr;
+        const tokenOut = l.side === 'buy' ? l.m.base.addr : l.m.quote.addr;
         ctx.swap?.({
           market: l.m.market, sizeUsd: l.size, side: l.side, quotedOut: amountOut,
-          leg: { kind: 'v3', pool: l.m.pool, amountIn: l.amountIn, tokenIn: l.side === 'buy' ? l.m.quote.addr : l.m.base.addr, tokenOut: l.side === 'buy' ? l.m.base.addr : l.m.quote.addr },
+          // the user's transaction: the Slipstream SwapRouter with a 0.5% slippage floor
+          leg: {
+            kind: 'tx', tokenIn, tokenOut, amountIn: l.amountIn, to: ROUTER,
+            data: encodeFunctionData({ abi: routerAbi, functionName: 'exactInputSingle', args: [{ tokenIn, tokenOut, tickSpacing: l.m.tickSpacing, recipient: SWAP_EXECUTOR, deadline: FAR_DEADLINE, amountIn: l.amountIn, amountOutMinimum: (amountOut * 995n) / 1000n, sqrtPriceLimitX96: 0n }] }),
+          },
+          fallback: { kind: 'v3', pool: l.m.pool, amountIn: l.amountIn, tokenIn, tokenOut },
         });
       }
       const rows = [...rowByKey.values()];

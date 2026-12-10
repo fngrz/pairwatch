@@ -1,4 +1,5 @@
 import { CHAINS as CHAIN_SPECS, type ChainId, type RouteShare } from '@shared';
+import { NEVER_ROUTE, ZEROEX_PROPAMMS } from './propamm.js';
 import { fetchJson, isFailure, mergeShares, type AggregatorRoute, type AggregatorSource, type Hex, type RouteFailure, type RouteRequest } from './source.js';
 
 /**
@@ -15,9 +16,9 @@ import { fetchJson, isFailure, mergeShares, type AggregatorRoute, type Aggregato
  *
  * Exercised against the live API on 2026-11-26 (Arbitrum, Base, BSC). Two
  * things that run showed: `taker` must be a plausible user address (the usual
- * 0x…dEaD placeholder is rejected), and the free tier takes a 0.15% volume fee
- * (`fees.zeroExFee`) out of `buyAmount` — so these quotes sit ~15 bps worse
- * than a fee-free integration would see.
+ * 0x…dEaD placeholder is rejected), and the free tier took a 0.15% volume fee
+ * (`fees.zeroExFee`) out of `buyAmount`. From 2026-12-03 the response reports
+ * no fee (`zeroExFee: null`) and the quotes no longer sit ~15 bps worse.
  */
 
 const BASE = process.env.ZEROEX_BASE_URL ?? 'https://api.0x.org';
@@ -39,9 +40,11 @@ export const zeroex: AggregatorSource = {
   // free-tier keys carry a per-second budget; ~3 calls/s across all chains
   minSpacingMs: 350,
   // AllowanceHolder.exec returns the inner call's bytes, not an amount — the
-  // fill would have to be read as a balance change, which the verifier does
-  // not do yet.
+  // simulation reads the fill as a balance change instead.
   txReturnsAmountOut: false,
+  propAmms: ZEROEX_PROPAMMS,
+  neverRoute: NEVER_ROUTE.zeroex,
+  simulatesForFree: true, // the quote carries the transaction
   unavailable: () => (API_KEY ? null : 'ZEROEX_API_KEY not set — the 0x Swap API is key-gated'),
 
   async route(req: RouteRequest): Promise<AggregatorRoute | RouteFailure> {
@@ -54,6 +57,7 @@ export const zeroex: AggregatorSource = {
     url.searchParams.set('sellAmount', req.amountIn.toString());
     url.searchParams.set('taker', req.taker);
     url.searchParams.set('slippageBps', '500');
+    if (req.exclude?.length) url.searchParams.set('excludedSources', req.exclude.join(','));
     const res = await fetchJson(url, { headers: { '0x-api-key': API_KEY, '0x-version': 'v2' } }, '0x');
     if (isFailure(res)) return res;
     const b = res.body;

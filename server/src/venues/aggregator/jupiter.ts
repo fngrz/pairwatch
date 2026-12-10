@@ -1,5 +1,6 @@
 import type { ChainId } from '@shared';
-import { fetchJson, isFailure, sharesFromPlan, type AggregatorRoute, type AggregatorSource, type PlanStep, type RouteFailure, type RouteRequest } from './source.js';
+import { JUPITER_PROPAMMS } from './propamm.js';
+import { fetchJson, isFailure, sharesFromPlan, type AggregatorRoute, type AggregatorSource, type BuiltSolanaTx, type PlanStep, type RouteFailure, type RouteRequest } from './source.js';
 
 /**
  * Jupiter (Solana) as an AGGREGATOR: one unrestricted quote per leg — the
@@ -35,6 +36,7 @@ async function quote(req: RouteRequest): Promise<{ body: any } | RouteFailure> {
   url.searchParams.set('amount', req.amountIn.toString());
   // wide: the quote is read for its outAmount, not held to a min-out
   url.searchParams.set('slippageBps', '500');
+  if (req.exclude?.length) url.searchParams.set('excludeDexes', req.exclude.join(','));
   return fetchJson(url, { headers: keyed ? { 'x-api-key': API_KEY } : {} }, 'Jupiter');
 }
 
@@ -43,10 +45,15 @@ export const jupiter: AggregatorSource = {
   name: 'Jupiter',
   color: { light: '#0D9488', dark: '#2DD4BF' },
   chains: CHAINS,
-  get minSpacingMs() { return keyed ? 250 : 1100; },
+  // the keyless host allows about one request a second, and a tick now asks
+  // for a route, its transaction and (where a propAMM was used) a second route
+  get minSpacingMs() { return keyed ? 250 : 1500; },
+  // keyless: simulate the smallest, a middle and the largest size only
+  verifySizes: (sizes) => (keyed || sizes.length <= 3 ? sizes : [Math.min(...sizes), [...sizes].sort((a, b) => a - b)[sizes.length >> 1], Math.max(...sizes)]),
   // moot on Solana: the EVM verifier does not apply (see engine.ts)
   txReturnsAmountOut: false,
   unavailable: () => null,
+  propAmms: JUPITER_PROPAMMS,
 
   async route(req: RouteRequest): Promise<AggregatorRoute | RouteFailure> {
     if (!CHAINS[req.chain]) return { failure: `Jupiter does not cover ${req.chain}` };
@@ -66,6 +73,20 @@ export const jupiter: AggregatorSource = {
       inputMint: String(s?.swapInfo?.inputMint ?? ''), outputMint: String(s?.swapInfo?.outputMint ?? ''),
       inAmount: String(s?.swapInfo?.inAmount ?? ''), outAmount: String(s?.swapInfo?.outAmount ?? ''),
     }));
-    return { amountOut, shares: sharesFromPlan(steps, req.tokenIn, req.amountIn) };
+    // the whole quote body is what /swap consumes to build the transaction
+    return { amountOut, shares: sharesFromPlan(steps, req.tokenIn, req.amountIn), handle: b };
+  },
+
+  /** POST /swap/v1/swap {quoteResponse, userPublicKey, wrapAndUnwrapSol} → { swapTransaction } */
+  async buildSolana(route: AggregatorRoute, taker: string, wrapSol: boolean): Promise<BuiltSolanaTx | RouteFailure> {
+    if (!route.handle) return { failure: 'Jupiter: nothing to build' };
+    const res = await fetchJson(new URL('/swap/v1/swap', base()), {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...(keyed ? { 'x-api-key': API_KEY } : {}) },
+      body: JSON.stringify({ quoteResponse: route.handle, userPublicKey: taker, wrapAndUnwrapSol: wrapSol }),
+    }, 'Jupiter');
+    if (isFailure(res)) return res;
+    const tx = res.body?.swapTransaction;
+    return typeof tx === 'string' ? { txBase64: tx } : { failure: 'Jupiter built no transaction' };
   },
 };

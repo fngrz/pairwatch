@@ -1,4 +1,4 @@
-import type { ChainId, SnapshotQuote, TickChain, TickInfo } from '@shared';
+import type { BenchQuote, ChainId, SnapshotQuote, TickChain, TickInfo } from '@shared';
 
 /**
  * Snapshot storage — where ticks live. The collector writes one tick every
@@ -19,6 +19,8 @@ export interface TickWrite {
   refReadAt: number;
   chains: TickChain[];
   rows: SnapshotQuote[];
+  /** comparison rows (role 'baseline' / 'cex') — stored, never part of `rows()`. */
+  bench?: Omit<BenchQuote, 'tickTs'>[];
 }
 
 export interface SnapshotStore {
@@ -39,11 +41,13 @@ export interface SnapshotStore {
   /** rows of COMPLETE ticks in [from, to] for the given markets — at one
    *  size, or every size when `sizeUsd` is null. */
   history(markets: readonly string[], sizeUsd: number | null, from: number, to: number): Promise<HistoryRow[]>;
+  /** every comparison row of the complete ticks in [from, to]. */
+  bench(from: number, to: number): Promise<BenchQuote[]>;
 }
 
 /** In-process store: DATA_SOURCE=sim and unit tests. */
 export class MemoryStore implements SnapshotStore {
-  private data = new Map<number, { info: TickInfo; chains: TickChain[]; rows: SnapshotQuote[] }>();
+  private data = new Map<number, { info: TickInfo; chains: TickChain[]; rows: SnapshotQuote[]; bench?: Omit<BenchQuote, 'tickTs'>[] }>();
 
   async init(): Promise<void> {}
   async close(): Promise<void> {}
@@ -56,7 +60,7 @@ export class MemoryStore implements SnapshotStore {
   async writeTick(t: TickWrite): Promise<void> {
     this.data.set(t.tickTs, {
       info: { tickTs: t.tickTs, startedAt: t.startedAt, finishedAt: t.finishedAt, complete: true, refReadAt: t.refReadAt },
-      chains: t.chains, rows: t.rows,
+      chains: t.chains, rows: t.rows, bench: t.bench ?? [],
     });
   }
 
@@ -90,6 +94,12 @@ export class MemoryStore implements SnapshotStore {
         if ((sizeUsd == null || r.sizeUsd === sizeUsd) && markets.includes(r.market)) out.push({ ...r, tickTs: info.tickTs });
       }
     }
+    return out;
+  }
+
+  async bench(from: number, to: number): Promise<BenchQuote[]> {
+    const out: BenchQuote[] = [];
+    for (const info of await this.ticks(from, to)) for (const r of this.data.get(info.tickTs)!.bench ?? []) out.push({ ...r, tickTs: info.tickTs });
     return out;
   }
 }

@@ -70,7 +70,11 @@ export class Collector {
       await this.store.beginTick(tickTs, startedAt);
       const cap = await this.source.collectTick(tickTs, startedAt + TICK_TIME_LIMIT_MS);
       const finishedAt = quiet ? tickTs : this.now();
-      await this.store.writeTick({ tickTs, startedAt, finishedAt, refReadAt: cap.refReadAt, chains: cap.chains, rows: cap.rows });
+      // a row with a role is a comparison row: stored, kept out of every venue read
+      await this.store.writeTick({
+        tickTs, startedAt, finishedAt, refReadAt: cap.refReadAt, chains: cap.chains,
+        rows: cap.rows.filter((r) => !r.role), bench: [...cap.rows.filter((r) => r.role), ...(cap.bench ?? [])],
+      });
       if (!quiet) {
         const ok = cap.rows.filter((r) => r.status === 'ok').length;
         const chains = cap.chains.map((c) => `${c.chain}:${c.status}${c.rpcCalls != null ? `(${c.rpcCalls} rpc)` : ''}`).join(' ');

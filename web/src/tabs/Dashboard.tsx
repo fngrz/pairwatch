@@ -8,6 +8,7 @@ import { C, KIND_LABEL, chainColor } from '../theme';
 import { Panel, SectionHead, MoreInfo, ChainLogo, MultiSelect, Select, PAGE_PAD, NextUpdate } from '../components/ui';
 import { LineChart, type ChartSeries } from '../components/LineChart';
 import { fetchHistory, fetchMatrix, fetchTicks, fetchVenueMatrix } from '../lib/api';
+import { BenchmarkSections } from './Benchmarks';
 import { fmtBps, fmtHm, fmtTick, localMs, sizeLabel, TZ } from '../lib/format';
 
 /**
@@ -578,6 +579,8 @@ export function DashboardTab() {
         </div>
         <NextUpdate />
       </Panel>
+
+      <BenchmarkSections product={product} span={span} k={k} />
 
       {tip && (
         <div role="tooltip" style={{

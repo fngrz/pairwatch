@@ -1,4 +1,5 @@
 import type { ChainId, RouteShare } from '@shared';
+import type { PropAmmSet } from './propamm.js';
 
 /**
  * An aggregator SOURCE — the only part that knows one aggregator's HTTP API.
@@ -21,6 +22,9 @@ export interface RouteRequest {
   amountIn: bigint;
   /** the address the route is quoted (and, for build, executed) for. */
   taker: string;
+  /** liquidity sources the route must not use, in the aggregator's own names
+   *  (the propAMM comparison: propamm.ts). */
+  exclude?: readonly string[];
 }
 
 /** What an aggregator answered for one leg. */
@@ -49,6 +53,9 @@ export interface BuiltTx {
 /** A leg that produced no route, and why. `rateLimited` pauses the queue. */
 export interface RouteFailure { failure: string; rateLimited?: boolean }
 
+/** a Solana swap transaction, base64, as the aggregator's API builds it. */
+export interface BuiltSolanaTx { txBase64: string }
+
 export interface AggregatorSource {
   /** lowercase kebab-case; a venue id is `${id}-${chain}`. */
   readonly id: string;
@@ -70,6 +77,22 @@ export interface AggregatorSource {
   /** the executable transaction for a route this source returned — used to
    *  verify the quote by simulation. Omit when `route()` already returns `tx`. */
   build?(req: RouteRequest, route: AggregatorRoute): Promise<BuiltTx | RouteFailure>;
+  /** Solana: the swap transaction for a route, for `taker` (a funded wallet
+   *  the simulation impersonates). `wrapSol` = the input is native SOL. */
+  buildSolana?(route: AggregatorRoute, taker: string, wrapSol: boolean): Promise<BuiltSolanaTx | RouteFailure>;
+  /** true when simulating a leg costs no extra API call (the quote already
+   *  carries its transaction). Only then is the baseline quote simulated too
+   *  and the measured gas used on the rows — otherwise the two sides of the
+   *  propAMM comparison would carry gas from different methods. */
+  readonly simulatesForFree?: boolean;
+  /** the sizes whose legs are simulated, when simulating every one would not
+   *  fit the API's rate limit (each costs a build call). Default: all. */
+  verifySizes?(sizesUsd: readonly number[]): readonly number[];
+  /** sources left out of EVERY quote, in the aggregator's own names (propamm.ts: NEVER_ROUTE). */
+  readonly neverRoute?: readonly string[];
+  /** which of this aggregator's sources are propAMMs. When set, every leg
+   *  that used one is quoted a second time without them (a baseline venue). */
+  readonly propAmms?: PropAmmSet;
 }
 
 export const isFailure = <T extends object>(r: T | RouteFailure): r is RouteFailure => 'failure' in r;

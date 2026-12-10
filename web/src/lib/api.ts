@@ -1,4 +1,4 @@
-import type { HistoryResponse, MatrixResponse, MetaResponse, SnapshotResponse, TickInfo, VenueMatrixResponse } from '@shared';
+import type { BenchmarksResponse, HistoryResponse, MatrixResponse, MetaResponse, SnapshotResponse, TickInfo, VenueMatrixResponse } from '@shared';
 
 /** The dashboard reads ONLY these endpoints — stored 15-minute snapshots. */
 async function get<T>(url: string): Promise<T> {
@@ -22,3 +22,6 @@ export const fetchMatrix = (market: string, from: number, to: number, venues: st
 /** per-venue median / best / worst cost over the same span. */
 export const fetchVenueMatrix = (market: string, from: number, to: number, stat: 'median' | 'best' | 'worst') =>
   get<VenueMatrixResponse>(`/api/venue-matrix?market=${encodeURIComponent(market)}&from=${from}&to=${to}&stat=${stat}`);
+/** the comparisons that are not venues, as medians over a span. */
+export const fetchBenchmarks = (market: string, from: number, to: number) =>
+  get<BenchmarksResponse>(`/api/benchmarks?market=${encodeURIComponent(market)}&from=${from}&to=${to}`);

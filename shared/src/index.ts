@@ -318,6 +318,19 @@ export interface QuoteRow {
    *  says when; absent for venues whose quotes ARE simulations (on-chain
    *  quoters) and for unsampled rows. */
   verifyBps?: number;
+  /** an aggregator leg whose own transaction was executed in a simulation
+   *  right after the quote: (quoted − simulated) / quoted, bps, per side. */
+  verifyAskBps?: number;
+  verifyBidBps?: number;
+  /** when each simulated leg was quoted, and how long after that its
+   *  transaction ran in the simulation (ms). */
+  verifyAskQuoteTs?: number;
+  verifyBidQuoteTs?: number;
+  verifyAskDelayMs?: number;
+  verifyBidDelayMs?: number;
+  /** why a leg's transaction could not be simulated, or that it reverted. */
+  verifyAskNote?: string;
+  verifyBidNote?: string;
   verifyTs?: number;
   /** realized cost vs the pair's CEX-AS-TAKER at this size, sign-normalized so
    *  positive = on-chain executes worse. Undefined for the CEX row itself. */
@@ -491,7 +504,29 @@ export interface SnapshotQuote {
   reason: string | null;
   /** aggregator rows: the route this side took (path → share of input). */
   route?: RouteShare[] | null;
+  /** absent = a venue. 'baseline' = a comparison row that never takes part in
+   *  the chain or venue figures (a router quoted without its propAMM sources);
+   *  'cex' = a centralised exchange's order book walked at this size. */
+  role?: BenchRole;
+  /** an API quote whose transaction was EXECUTED in a simulation right after
+   *  it was quoted: (quoted − simulated) / quoted in bps, positive = the swap
+   *  returned less than the quote promised. Absent = not simulated. */
+  verifyBps?: number | null;
+  /** how long after the quote the simulation ran, ms. */
+  verifyDelayMs?: number | null;
+  /** `verifyBps` with the reference's own movement between the quote and the
+   *  simulation taken out (a rising price costs a buy and helps a sell). The
+   *  reference is recorded once a second, so a sub-second delay moves it
+   *  little. Absent when the reference was not on record at both moments. */
+  verifyNetBps?: number | null;
 }
+
+export type BenchRole = 'baseline' | 'cex';
+/** the `chain` of a centralised exchange's rows. */
+export const CEX_CHAIN = 'cex' as const;
+/** a comparison row as served by /api/benchmarks: a SnapshotQuote whose chain
+ *  may be the pseudo-chain 'cex'. */
+export type BenchQuote = Omit<SnapshotQuote, 'chain'> & { chain: ChainId | typeof CEX_CHAIN; tickTs: number };
 
 export interface TickInfo {
   /** the clock time of the tick (epoch ms, a quarter hour UTC). */
@@ -1014,4 +1049,194 @@ export interface MetaResponse {
   tickIntervalMs: number;
   /** whether the 5-second quote stream is running (LIVE_STREAM=1). */
   liveStream: boolean;
+  /** per router (source id): the liquidity sources counted as propAMMs and
+   *  excluded in the with/without comparison. */
+  propAmmLists?: Record<string, readonly string[]>;
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// Comparisons that are not venues: routers with and without propAMMs, router
+// quotes against their simulated transaction, and centralised exchanges
+// ──────────────────────────────────────────────────────────────────────────
+
+/**
+ * Taker fee per exchange, in bps of the trade, at the entry tier (a new
+ * account) and the top published volume tier. The CEX rows are stored WITHOUT
+ * a fee; the dashboard adds the chosen tier's. Read 2026-12-04:
+ *  - Binance: 10 / 2.3 (VIP 9, no BNB discount) — binance.com/en/fee/schedule.
+ *  - Kraken Pro: 80 / 5 ($500M+) — kraken.com/pro/fees.
+ *  - OKX: 10 / 2 (VIP 8) — OKX's fee-adjustment notice of 2026-09-09.
+ *  - Coinbase Advanced: 90 / 2 ($1B+) — third-party trackers only; Coinbase
+ *    shows its schedule to logged-in users, so this pair is UNCONFIRMED.
+ */
+export const CEX_TAKER_FEE_BPS: Record<RefSource, { entry: number; top: number }> = {
+  binance: { entry: 10, top: 2.3 },
+  coinbase: { entry: 90, top: 2 },
+  okx: { entry: 10, top: 2 },
+  kraken: { entry: 80, top: 5 },
+};
+export type CexFeeTier = 'none' | 'top' | 'entry';
+export const cexFeeBps = (exchange: RefSource, tier: CexFeeTier): number => (tier === 'none' ? 0 : CEX_TAKER_FEE_BPS[exchange][tier]);
+
+/** the id of a router's "without propAMMs" comparison venue. */
+export const noPropId = (venueId: string): string => `${venueId}-noprop`;
+
+export interface PropValueCell {
+  /** the router's cost as quoted, and with its propAMM sources excluded
+   *  (per trade, gas included) — medians over the span. */
+  withBps: number | null;
+  withoutBps: number | null;
+  /** without − with: POSITIVE = propAMMs made the router's quote cheaper. The
+   *  median of the per-snapshot differences, not the difference of medians. */
+  deltaBps: number | null;
+  /** mean share of the route's input that crossed a propAMM (0–1). */
+  propShare: number | null;
+  /** snapshots in which both quotes filled the size. */
+  ticks: number;
+}
+export interface PropValueRow { venueId: string; chain: ChainId; cells: Record<number, PropValueCell> }
+
+export interface VerifyCell {
+  /** median over the span of each snapshot's WORSE side: (quoted − simulated)
+   *  / quoted in bps, positive = the transaction returned less than quoted. */
+  gapBps: number | null;
+  /** the same median of the gap NET of the reference's movement between the
+   *  quote and the simulation; null when no leg had one. */
+  netBps: number | null;
+  /** legs whose transaction was simulated, and how many of them reverted. */
+  legs: number;
+  failed: number;
+  /** of the legs that executed, how many returned LESS than quoted. Timing
+   *  noise goes both ways; a router that overstates goes one way. */
+  short: number;
+}
+export interface VerifyRow {
+  venueId: string;
+  chain: ChainId;
+  /** median time between a quote and its simulation, ms, over every simulated leg. */
+  delayMs: number | null;
+  cells: Record<number, VerifyCell>;
+}
+
+export interface CexCell {
+  /** the book walked at this size, per trade: (buy + sell) / 2 against the
+   *  book's own mid, WITHOUT a fee — the median over the span. */
+  costBps: number | null;
+  ticks: number;
+  reason: string | null;
+}
+export interface CexRow { exchange: RefSource; market: string; cells: Record<number, CexCell> }
+
+export interface BenchmarksResponse {
+  market: string;
+  from: number;
+  to: number;
+  ticks: number;
+  propValue: PropValueRow[];
+  verify: VerifyRow[];
+  cex: CexRow[];
+}
+
+const medianOf = (xs: readonly number[]): number | null => {
+  if (!xs.length) return null;
+  const a = [...xs].sort((x, y) => x - y);
+  return (a[(a.length - 1) >> 1] + a[a.length >> 1]) / 2;
+};
+
+/** a path label crossed a propAMM when any venue on it is one (the labels are
+ *  the router's own; `isPropAmm` is the router's list). */
+export type IsPropAmm = (venueId: string, label: string) => boolean;
+
+/**
+ * Fold a span of snapshots into the three comparisons. `venueRows` are the
+ * routers' ordinary rows (they carry `verifyBps` and the route), `benchRows`
+ * the stored comparison rows (role 'baseline' and 'cex'); both carry `tickTs`.
+ * `propShareOf` gives a route's propAMM share (the server knows each router's
+ * list); `cexMarkets` are the exchange books that belong to the selection.
+ */
+export function benchmarks(
+  venueRows: readonly (SnapshotQuote & { tickTs: number })[], benchRows: readonly BenchQuote[], sizes: readonly number[],
+  propShareOf: (venueId: string, route: readonly RouteShare[]) => number, cexMarkets: readonly string[],
+): Pick<BenchmarksResponse, 'propValue' | 'verify' | 'cex'> {
+  const byTick = <T extends { tickTs: number }>(rows: readonly T[]): Map<number, T[]> => {
+    const m = new Map<number, T[]>();
+    for (const r of rows) { const l = m.get(r.tickTs); if (l) l.push(r); else m.set(r.tickTs, [r]); }
+    return m;
+  };
+  const agg = venueRows.filter((r) => r.venueKind === 'aggregator');
+  const base = benchRows.filter((r) => r.role === 'baseline') as unknown as (SnapshotQuote & { tickTs: number })[];
+  const aggByTick = byTick(agg), baseByTick = byTick(base);
+
+  // ── with vs without propAMMs ──
+  const prop = new Map<string, { chain: ChainId; d: Map<number, { w: number[]; wo: number[]; delta: number[]; share: number[] }> }>();
+  for (const [tick, rows] of aggByTick) {
+    const without = new Map(venueCells(baseByTick.get(tick) ?? []).map((c) => [`${c.venueId}|${c.market}|${c.sizeUsd}`, c]));
+    const shareBy = new Map<string, number[]>();
+    for (const r of rows) if (r.route?.length) { const k = `${r.venueId}|${r.market}|${r.sizeUsd}`; shareBy.set(k, [...(shareBy.get(k) ?? []), propShareOf(r.venueId, r.route)]); }
+    for (const c of venueCells(rows)) {
+      const wo = without.get(`${noPropId(c.venueId)}|${c.market}|${c.sizeUsd}`);
+      if (c.cellCost == null || wo?.cellCost == null) continue;
+      const v = prop.get(c.venueId) ?? { chain: c.chain, d: new Map() };
+      const cell = v.d.get(c.sizeUsd) ?? { w: [], wo: [], delta: [], share: [] };
+      cell.w.push(c.cellCost); cell.wo.push(wo.cellCost); cell.delta.push(wo.cellCost - c.cellCost);
+      const sh = shareBy.get(`${c.venueId}|${c.market}|${c.sizeUsd}`);
+      cell.share.push(sh?.length ? sh.reduce((a, b) => a + b, 0) / sh.length : 0);
+      v.d.set(c.sizeUsd, cell); prop.set(c.venueId, v);
+    }
+  }
+  const propValue: PropValueRow[] = [...prop].map(([venueId, v]) => ({
+    venueId, chain: v.chain,
+    cells: Object.fromEntries(sizes.map((s) => {
+      const c = v.d.get(s);
+      return [s, c
+        ? { withBps: medianOf(c.w), withoutBps: medianOf(c.wo), deltaBps: medianOf(c.delta), propShare: c.share.reduce((a, b) => a + b, 0) / c.share.length, ticks: c.delta.length }
+        : { withBps: null, withoutBps: null, deltaBps: null, propShare: null, ticks: 0 }];
+    })),
+  }));
+
+  // ── quote vs simulated transaction ──
+  const ver = new Map<string, { chain: ChainId; delays: number[]; d: Map<number, { worst: Map<string, number>; net: Map<string, number>; legs: number; failed: number; short: number }> }>();
+  for (const r of agg) {
+    const failed = r.verifyBps == null && r.status === 'ok' && !!r.reason && /did not execute/.test(r.reason);
+    if (r.verifyBps == null && !failed) continue;
+    const v = ver.get(r.venueId) ?? { chain: r.chain, delays: [] as number[], d: new Map() };
+    const cell = v.d.get(r.sizeUsd) ?? { worst: new Map<string, number>(), net: new Map<string, number>(), legs: 0, failed: 0, short: 0 };
+    cell.legs++;
+    if (failed) cell.failed++;
+    else {
+      const k = `${r.tickTs}|${r.market}`;
+      cell.worst.set(k, Math.max(cell.worst.get(k) ?? -Infinity, r.verifyBps!));
+      if (r.verifyNetBps != null) cell.net.set(k, Math.max(cell.net.get(k) ?? -Infinity, r.verifyNetBps));
+      if (r.verifyBps! > 0) cell.short++;
+      if (r.verifyDelayMs != null) v.delays.push(r.verifyDelayMs);
+    }
+    v.d.set(r.sizeUsd, cell); ver.set(r.venueId, v);
+  }
+  const verify: VerifyRow[] = [...ver].map(([venueId, v]) => ({
+    venueId, chain: v.chain, delayMs: medianOf(v.delays),
+    cells: Object.fromEntries(sizes.map((s) => {
+      const c = v.d.get(s);
+      return [s, { gapBps: c ? medianOf([...c.worst.values()]) : null, netBps: c ? medianOf([...c.net.values()]) : null, legs: c?.legs ?? 0, failed: c?.failed ?? 0, short: c?.short ?? 0 }];
+    })),
+  }));
+
+  // ── centralised exchanges ──
+  const cexBy = new Map<string, Map<number, { cost: number[]; reason: string | null }>>();
+  for (const [, rows] of byTick(benchRows.filter((r) => r.role === 'cex' && cexMarkets.includes(r.market)))) {
+    for (const c of venueCells(rows as unknown as SnapshotQuote[], { includeGas: false })) {
+      const k = `${c.venueId}|${c.market}`;
+      const m = cexBy.get(k) ?? new Map();
+      const cell = m.get(c.sizeUsd) ?? { cost: [], reason: null };
+      if (c.cellCost != null) cell.cost.push(c.cellCost); else cell.reason = c.reason;
+      m.set(c.sizeUsd, cell); cexBy.set(k, m);
+    }
+  }
+  const cex: CexRow[] = [...cexBy].map(([k, m]) => {
+    const [venueId, market] = k.split('|');
+    return {
+      exchange: venueId.replace(/^cex-/, '') as RefSource, market,
+      cells: Object.fromEntries(sizes.map((s) => { const c = m.get(s); return [s, { costBps: c ? medianOf(c.cost) : null, ticks: c?.cost.length ?? 0, reason: c && !c.cost.length ? c.reason : null }]; })),
+    };
+  });
+  return { propValue, verify, cex };
 }

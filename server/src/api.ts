@@ -1,6 +1,6 @@
 import type { Express, Request, Response } from 'express';
 import {
-  CHAINS, MARKETS, PRODUCTS, SIZES_USD, TICK_INTERVAL_MS, chainBest, marketsForKey, pairsOnChain, venueCells, venueWindowMatrix, windowMatrix,
+  CHAINS, MARKETS, PRODUCTS, SIZES_USD, TICK_INTERVAL_MS, benchmarks, chainBest, marketsForKey, pairOf, type BenchmarksResponse, pairsOnChain, venueCells, venueWindowMatrix, windowMatrix,
   type ChainId, type ChainRule, type HistoryPoint, type HistoryResponse, type KindFilter, type MatrixResponse, type MetaResponse, type SnapshotResponse, type VenueCell,
   type VenueMatrixResponse, type WindowStat,
 } from '@shared';
@@ -8,6 +8,7 @@ import type { DataSource } from './datasource/index.js';
 import type { SnapshotStore, HistoryRow } from './store/index.js';
 import { config } from './config.js';
 import { venueMeta } from './venues/registry.js';
+import { PROPAMM_LISTS, propShareOfVenue } from './venues/aggregator/propamm.js';
 
 /**
  * The dashboard's API — every endpoint reads the snapshot store, so what the
@@ -184,6 +185,28 @@ export function registerSnapshotApi(app: Express, source: DataSource, store: Sna
     res.json(body);
   }));
 
+  // the comparisons that are not venues: routers with and without propAMMs,
+  // router quotes against their simulated transaction, centralised exchanges
+  app.get('/api/benchmarks', guard(async (req, res) => {
+    const market = str(req.query.market);
+    const markets = marketsForKey(market);
+    if (!market || !markets.length) return res.status(400).json({ error: 'market query param required (product id or pair)' });
+    const last = await store.latestCompleteTick();
+    if (!last) return res.json({ market, from: 0, to: 0, ticks: 0, propValue: [], verify: [], cex: [] } satisfies BenchmarksResponse);
+    const span = spanOf(req.query, last.tickTs);
+    if ('error' in span) return res.status(400).json(span);
+    const { from, to } = span;
+    const [ticks, rows, bench] = await Promise.all([store.ticks(from, to), store.history(markets, null, from, to), store.bench(from, to)]);
+    // an exchange book belongs to the selection when its asset is a selected pair's base
+    const assets = new Set(markets.map((m) => pairOf(m)?.base).filter(Boolean));
+    const cexMarkets = [...new Set(bench.filter((r) => r.role === 'cex' && assets.has(r.market.split('/')[0])).map((r) => r.market))];
+    const body: BenchmarksResponse = {
+      market, from, to, ticks: ticks.length,
+      ...benchmarks(rows, bench.filter((r) => r.role === 'cex' || markets.includes(r.market)), [...SIZES_USD], propShareOfVenue, cexMarkets),
+    };
+    res.json(body);
+  }));
+
   app.get('/api/meta', (_req, res) => {
     const venues = venueMeta().filter((v) => v.role === 'venue');
     const chainIds = [...new Set(venues.map((v) => v.chain).filter((c): c is ChainId => !!c))];
@@ -198,6 +221,7 @@ export function registerSnapshotApi(app: Express, source: DataSource, store: Sna
       sizesUsd: [...SIZES_USD],
       tickIntervalMs: TICK_INTERVAL_MS,
       liveStream: config.liveStream,
+      propAmmLists: PROPAMM_LISTS,
     };
     res.json(body);
   });

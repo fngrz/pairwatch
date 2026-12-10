@@ -20,6 +20,8 @@ import type { SwapLeg } from '../chain/swap-sim.js';
  *  collector stores it (status + reason) so an empty dashboard cell can say
  *  what happened instead of showing nothing. */
 export interface QuoteMiss {
+  /** which of the adapter's venues missed, when it has more than one. */
+  venueId?: string;
   market: string;
   sizeUsd: number;
   side: Side;
@@ -37,6 +39,10 @@ export interface SwapIntent {
   sizeUsd: number;
   side: Side;
   leg: SwapLeg;
+  /** tried when `leg` cannot be simulated — the pool-direct swap behind a
+   *  router transaction, so a router that will not run still leaves a
+   *  measured gas figure (without the router's own share). */
+  fallback?: SwapLeg;
   /** what the quoter said this swap returns (raw units of the output token). */
   quotedOut: bigint;
 }

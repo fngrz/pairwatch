@@ -105,7 +105,7 @@ export async function simulateSolanaSwap(
       sigVerify: false, replaceRecentBlockhash: true, innerInstructions: true, commitment: 'confirmed',
     });
   } catch (e) {
-    return { failure: `simulateTransaction failed: ${(e as Error).message}` };
+    return { failure: `simulateTransaction failed: ${(e as Error).message}`, infra: true };
   }
   if (sim.value.err) {
     const lastLog = (sim.value.logs ?? []).filter((l) => l.includes('Error') || l.includes('failed')).at(-1);
