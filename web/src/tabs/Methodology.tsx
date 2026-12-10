@@ -113,7 +113,7 @@ export function MethodologyTab() {
       <Section title="Router Quotes Against Simulation">
         <P>A router's price is a promise from its API. To see whether the promise holds, its own transaction is executed in a simulation right after each quote.</P>
         <List items={[
-          <><B>EVM chains.</B> The transaction KyberSwap or 0x returns is sent in a simulation at the chain's latest state, from a wallet given the tokens for the purpose. What arrives is compared with what was quoted.</>,
+          <><B>EVM chains.</B> The transaction KyberSwap or 0x returns is sent in a simulation at the chain's latest state, from a wallet given the tokens for the purpose. What arrives is compared with what was quoted. 0x is simulated at every size; KyberSwap at three (the smallest, a middle one and the largest), because each of its simulations costs an extra API call.</>,
           <><B>The figure</B> is how much less arrived than was quoted, in bps. Negative means more arrived. A transaction that fails is counted separately.</>,
           <><B>Timing.</B> The simulation runs as soon as the router's transaction is in hand: with the quote for 0x, and after one more API call for KyberSwap and Jupiter. The delay is measured for every trade and shown per router.</>,
           <><B>Net of price movement.</B> The price can move during that delay. A second figure takes out how far the reference price moved between the quote and the simulation (a rising price hurts a buy and helps a sell). The reference is recorded once a second, so this changes little when the delay is under a second.</>,

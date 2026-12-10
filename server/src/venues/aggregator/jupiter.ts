@@ -1,6 +1,6 @@
 import type { ChainId } from '@shared';
 import { JUPITER_PROPAMMS } from './propamm.js';
-import { fetchJson, isFailure, sharesFromPlan, type AggregatorRoute, type AggregatorSource, type BuiltSolanaTx, type PlanStep, type RouteFailure, type RouteRequest } from './source.js';
+import { fetchJson, isFailure, sharesFromPlan, threeSizes, type AggregatorRoute, type AggregatorSource, type BuiltSolanaTx, type PlanStep, type RouteFailure, type RouteRequest } from './source.js';
 
 /**
  * Jupiter (Solana) as an AGGREGATOR: one unrestricted quote per leg — the
@@ -49,7 +49,7 @@ export const jupiter: AggregatorSource = {
   // for a route, its transaction and (where a propAMM was used) a second route
   get minSpacingMs() { return keyed ? 250 : 1500; },
   // keyless: simulate the smallest, a middle and the largest size only
-  verifySizes: (sizes) => (keyed || sizes.length <= 3 ? sizes : [Math.min(...sizes), [...sizes].sort((a, b) => a - b)[sizes.length >> 1], Math.max(...sizes)]),
+  verifySizes: (sizes) => (keyed ? sizes : threeSizes(sizes)),
   // moot on Solana: the EVM verifier does not apply (see engine.ts)
   txReturnsAmountOut: false,
   unavailable: () => null,

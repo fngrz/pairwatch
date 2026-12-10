@@ -1,5 +1,6 @@
 import type { ChainId, RouteShare } from '@shared';
 import { KYBERSWAP_PROPAMMS, NEVER_ROUTE } from './propamm.js';
+import { threeSizes } from './source.js';
 import { fetchJson, isFailure, mergeShares, type AggregatorRoute, type AggregatorSource, type BuiltTx, type Hex, type RouteFailure, type RouteRequest } from './source.js';
 
 /**
@@ -44,6 +45,10 @@ export const kyberswap: AggregatorSource = {
   txReturnsAmountOut: true, // MetaAggregationRouterV2.swap → (returnAmount, gasUsed)
   unavailable: () => null,
   propAmms: KYBERSWAP_PROPAMMS,
+  // each simulation costs a build call through the same paced queue; every
+  // size would double a pass that already runs close to the tick's limit when
+  // the API rate-limits the server (seen on the hosted deployment 2026-12-10)
+  verifySizes: threeSizes,
   neverRoute: NEVER_ROUTE.kyberswap,
 
   async route(req: RouteRequest): Promise<AggregatorRoute | RouteFailure> {

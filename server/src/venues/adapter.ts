@@ -68,7 +68,11 @@ export interface AdapterContext {
    *  read, so an on-chain adapter needs no block logic of its own. An
    *  API-quoted adapter must AWAIT fresh legs when this is set: a tick calls
    *  quote() once, so there is no later poll to serve a background refresh. */
-  snapshot?: { tickTs: number; blockNumber?: bigint };
+  snapshot?: { tickTs: number; blockNumber?: bigint;
+    /** when the tick stops waiting (epoch ms). A venue that is still working
+     *  then is recorded as a failure, so an adapter that gathers its answer
+     *  piece by piece should return what it has shortly before. */
+    deadlineAt?: number };
   /** report a leg that produced no row (revert, sanity band, no route). Absent
    *  outside a snapshot tick — call it as `ctx.miss?.(…)`. */
   miss?: (m: QuoteMiss) => void;

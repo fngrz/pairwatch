@@ -95,6 +95,10 @@ export interface AggregatorSource {
   readonly propAmms?: PropAmmSet;
 }
 
+/** the smallest, a middle and the largest size — for a source that cannot afford to simulate every one. */
+export const threeSizes = (sizes: readonly number[]): readonly number[] =>
+  (sizes.length <= 3 ? sizes : [Math.min(...sizes), [...sizes].sort((a, b) => a - b)[sizes.length >> 1], Math.max(...sizes)]);
+
 export const isFailure = <T extends object>(r: T | RouteFailure): r is RouteFailure => 'failure' in r;
 
 /** fold per-path entries into one share per distinct label, largest first. */

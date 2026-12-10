@@ -60,6 +60,8 @@ const RATE_LIMIT_PAUSE_MS = 20_000;
 /** a route with less than this share through propAMMs is treated as using
  *  none: re-quoting it would compare two calls' noise, not propAMMs. */
 const MIN_PROP_SHARE = 0.01;
+/** how long before the tick's limit a snapshot stops waiting for a pass. */
+const DEADLINE_MARGIN_MS = 8_000;
 /** a leg older than this stops producing a row. A pass now asks for a route,
  *  its transaction and sometimes a second route per leg, so the first legs of a
  *  tick are a couple of minutes old when the last one lands; each row is
@@ -185,6 +187,8 @@ export function createAggregatorAdapter(source: AggregatorSource, chain: ChainId
   let failureNoted: string | null = null;
   let ledger: FidelityLedger | undefined;
   let verifyOffNoted = false;
+  /** the last snapshot's pass was still running at the tick's limit. */
+  let cutShort = false;
   const usdcMint = TOKENS.USDC?.deployments.solana?.address, wsolMint = TOKENS.WSOL?.deployments.solana?.address;
 
   const slotKey = (market: string, size: number) => `${market}|${size}`;
@@ -367,8 +371,15 @@ export function createAggregatorAdapter(source: AggregatorSource, chain: ChainId
         if (!unavailableNoted) { unavailableNoted = true; ctx.note('venue.quote.unavailable', `${source.name} (${chain}): ${off}`); }
         return [];
       }
-      if (ctx.snapshot) await startRefresh(ctx, sizesUsd);
-      else void startRefresh(ctx, sizesUsd);
+      if (ctx.snapshot) {
+        // a pass that is still running near the tick's limit is not waited out:
+        // the legs already quoted are served, and the rest say why they are
+        // missing — instead of the whole venue being recorded as unanswered
+        const pass = startRefresh(ctx, sizesUsd);
+        const left = (ctx.snapshot.deadlineAt ?? Infinity) - DEADLINE_MARGIN_MS - Date.now();
+        cutShort = Number.isFinite(left) && await Promise.race([pass.then(() => false), sleep(Math.max(0, left)).then(() => true)]);
+        if (cutShort) ctx.note('venue.api.degraded', `${source.name} (${chain}): its quotes were still arriving at the snapshot's time limit — the sizes not reached are stored without a value (its API is slow or rate-limiting)`);
+      } else void startRefresh(ctx, sizesUsd);
 
       // every leg failing for the same reason is an outage, not thin liquidity
       const slots = [...cache.values()];
@@ -390,7 +401,7 @@ export function createAggregatorAdapter(source: AggregatorSource, chain: ChainId
           const slot: Slot = legs.get(slotKey(m.market, size)) ?? {};
           const use = (side: 'buy' | 'sell', leg?: CachedLeg, why?: string): (CachedLeg & { bps: number }) | null => {
             if (!leg || now - leg.ts > LEG_TTL_MS) {
-              ctx.miss?.({ venueId: venue.id, market: m.market, sizeUsd: size, side, status: 'no_quote', reason: why ?? `${source.name} returned no route at this size` });
+              ctx.miss?.({ venueId: venue.id, market: m.market, sizeUsd: size, side, status: 'no_quote', reason: why ?? (cutShort ? `${source.name} had not been asked for this size when the snapshot's time limit was reached` : `${source.name} returned no route at this size`) });
               return null;
             }
             const bps = (leg.px / mid - 1) * 1e4;

@@ -577,7 +577,7 @@ export class LiveDataSource extends BaseSource {
     const midAt = (market: string, ts: number): number => REFERENCES.refForPair(market, ts)?.mid ?? 0;
 
     const failed: string[] = [];
-    const quoted = await Promise.all(adapters.map(async (a) => {
+    const runAdapter = async (a: VenueAdapter) => {
       const misses: QuoteMiss[] = [];
       const swaps: SwapIntent[] = [];
       let rows: QuoteRow[] = [];
@@ -587,7 +587,7 @@ export class LiveDataSource extends BaseSource {
         const ctx: AdapterContext = {
           ...base, pricer,
           ...(evm ? { client: pinClient(evm.client, blockNumber) } : {}),
-          snapshot: { tickTs, ...(evm ? { blockNumber } : {}) },
+          snapshot: { tickTs, deadlineAt, ...(evm ? { blockNumber } : {}) },
           miss: (m) => misses.push(m),
           swap: (s) => swaps.push(s),
         };
@@ -602,10 +602,19 @@ export class LiveDataSource extends BaseSource {
         failed.push(a.venues()[0]?.name ?? 'venue');
       }
       return { a, rows, misses, swaps, error };
-    }));
-
+    };
+    // API-quoted venues (the routers) take minutes: a paced queue of calls per
+    // leg. The on-chain venues answer in seconds, and their swaps are
+    // simulated AS SOON AS THEY HAVE, beside the routers and not after them —
+    // a router that runs to the tick's limit must not cost the pools their
+    // simulation (seen 2026-12-10: KyberSwap ran out the five minutes on BNB
+    // Chain and every pool there fell back to its quoter's gas estimate).
+    const isApi = (a: VenueAdapter): boolean => (a.method ?? 'quoter') === 'api_quote';
+    const apiQuoted = Promise.all(adapters.filter(isApi).map(runAdapter));
+    const chainQuoted = await Promise.all(adapters.filter((a) => !isApi(a)).map(runAdapter));
     // the real swap behind every quoted leg, at the same pinned block
-    const sims = evm ? await this.simulateChain(pinClient(evm.client, blockNumber), deadlineAt, quoted, id, gas) : new Map<VenueAdapter, Map<string, SwapSimResult>>();
+    const sims = evm ? await this.simulateChain(pinClient(evm.client, blockNumber), deadlineAt, chainQuoted, id, gas) : new Map<VenueAdapter, Map<string, SwapSimResult>>();
+    const quoted = [...chainQuoted, ...(await apiQuoted)];
 
     const perAdapter = quoted.map(({ a, rows, misses, error }) => {
       const pinned = evm && (a.method ?? 'quoter') === 'quoter' ? Number(blockNumber) : null;
