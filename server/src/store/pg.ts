@@ -2,7 +2,8 @@ import pg from 'pg';
 import { readdirSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
-import type { BenchQuote, ChainId, SnapshotQuote, TickChain, TickInfo } from '@shared';
+import type { BenchRole, BenchQuote, ChainId, SnapshotQuote, TickChain, TickInfo } from '@shared';
+import { CEX_FEE_SCHEDULE, CEX_FEE_TIERS, REF_SOURCES } from '@shared';
 import type { HistoryRow, SnapshotStore, TickWrite } from './index.js';
 
 /**
@@ -77,6 +78,27 @@ export class PgStore implements SnapshotStore {
 
   async init(): Promise<void> {
     await migrate(this.pool, (m) => console.log(`[mpamm] ${m}`));
+    await this.syncCexFees();
+  }
+
+  /** `cex_fees` mirrors the code's own schedule: rewritten whole at every boot. */
+  private async syncCexFees(): Promise<void> {
+    const rows = REF_SOURCES.flatMap((ex) => CEX_FEE_TIERS.map((tier) => ({ ex, tier, s: CEX_FEE_SCHEDULE[ex] })));
+    const client = await this.pool.connect();
+    try {
+      await client.query('begin');
+      await client.query('delete from cex_fees');
+      for (const { ex, tier, s } of rows) {
+        await client.query('insert into cex_fees (exchange, tier, taker_bps, volume, source, read_on, confirmed) values ($1,$2,$3,$4,$5,$6,$7)',
+          [ex, tier, s.tiers[tier].bps, s.tiers[tier].volume, s.source, s.readOn, s.confirmed]);
+      }
+      await client.query('commit');
+    } catch (e) {
+      await client.query('rollback').catch(() => undefined);
+      console.warn(`[mpamm] could not write cex_fees: ${(e as Error).message}`);
+    } finally {
+      client.release();
+    }
   }
 
   async close(): Promise<void> { await this.pool.end(); }
@@ -174,11 +196,11 @@ export class PgStore implements SnapshotStore {
     return r.rows.map(quoteRow);
   }
 
-  async bench(from: number, to: number): Promise<BenchQuote[]> {
+  async bench(from: number, to: number, role?: BenchRole): Promise<BenchQuote[]> {
     const r = await this.pool.query(
       `select q.* from quotes q join ticks t using (tick_ts)
-       where t.complete and q.role <> 'venue' and q.tick_ts between $1 and $2 order by q.tick_ts`,
-      [iso(from), iso(to)],
+       where t.complete and q.role <> 'venue' and ($3::text is null or q.role = $3) and q.tick_ts between $1 and $2 order by q.tick_ts`,
+      [iso(from), iso(to), role ?? null],
     );
     return r.rows.map((row: any) => ({ ...quoteRow(row), tickTs: ms(row.tick_ts)! }) as BenchQuote);
   }

@@ -1,6 +1,6 @@
 import type { Express, Request, Response } from 'express';
 import {
-  CHAINS, MARKETS, PRODUCTS, SIZES_USD, TICK_INTERVAL_MS, benchmarks, chainBest, marketsForKey, pairOf, type BenchmarksResponse, pairsOnChain, venueCells, venueWindowMatrix, windowMatrix,
+  CEX_VIEWS, CHAINS, MARKETS, PRODUCTS, SIZES_USD, TICK_INTERVAL_MS, benchmarks, cexCosts, versusCex, type BenchQuote, type CexView, type SnapshotQuote, chainBest, marketsForKey, pairOf, type BenchmarksResponse, pairsOnChain, venueCells, venueWindowMatrix, windowMatrix,
   type ChainId, type ChainRule, type HistoryPoint, type HistoryResponse, type KindFilter, type MatrixResponse, type MetaResponse, type SnapshotResponse, type VenueCell,
   type VenueMatrixResponse, type WindowStat,
 } from '@shared';
@@ -49,6 +49,13 @@ function timeParam(v: unknown): number | undefined {
 }
 
 /** `rule=one-venue` selects the single-venue chain rule; anything else is per-side. */
+/** `cex=` — what every on-chain cost is measured against: the mid ('off', the
+ *  default) or the same trade on a centralised exchange. */
+function cexParam(v: unknown): CexView {
+  const s = str(v) as CexView | undefined;
+  return s && CEX_VIEWS.includes(s) ? s : 'off';
+}
+
 function ruleParam(v: unknown): ChainRule {
   return str(v) === 'one-venue' ? 'one-venue' : 'per-side';
 }
@@ -96,21 +103,39 @@ export function registerSnapshotApi(app: Express, source: DataSource, store: Sna
     fn(req, res).catch((e) => res.status(503).json({ error: `snapshot store unavailable: ${(e as Error).message}` }));
   };
 
-  const snapshotOf = async (tickTs: number | null, marketKey: string | undefined): Promise<SnapshotResponse> => {
+  /** re-measure rows against the CEX cost of each one's own snapshot (the
+   *  order books stored with that snapshot); 'off' returns them untouched. */
+  const againstCex = async <T extends SnapshotQuote>(rows: T[], tickOf: (r: T) => number, view: CexView, from: number, to: number): Promise<T[]> => {
+    if (view === 'off' || !rows.length) return rows;
+    const byTick = new Map<number, BenchQuote[]>();
+    for (const b of await store.bench(from, to, 'cex')) { const l = byTick.get(b.tickTs); if (l) l.push(b); else byTick.set(b.tickTs, [b]); }
+    const costs = new Map<number, Map<string, number>>();
+    const groups = new Map<number, T[]>();
+    for (const r of rows) { const t = tickOf(r); const g = groups.get(t); if (g) g.push(r); else groups.set(t, [r]); }
+    const out: T[] = [];
+    for (const [t, g] of groups) {
+      let c = costs.get(t);
+      if (!c) { c = cexCosts(byTick.get(t) ?? [], view); costs.set(t, c); }
+      out.push(...versusCex(g, c));
+    }
+    return out;
+  };
+
+  const snapshotOf = async (tickTs: number | null, marketKey: string | undefined, view: CexView = 'off'): Promise<SnapshotResponse> => {
     const tick = tickTs == null ? null : await store.tick(tickTs);
     if (!tick?.complete) return { tick: null, chains: [], rows: [] };
     const [chains, rows] = await Promise.all([
       store.chains(tick.tickTs),
       store.rows(tick.tickTs, marketKey ? marketsForKey(marketKey) : undefined),
     ]);
-    return { tick, chains, rows };
+    return { tick, chains, rows: await againstCex(rows, () => tick.tickTs, view, tick.tickTs, tick.tickTs) };
   };
 
   app.get('/api/snapshot/latest', guard(async (req, res) => {
     const market = str(req.query.market);
     if (market && !marketsForKey(market).length) return res.status(400).json({ error: `unknown market '${market}'` });
     const last = await store.latestCompleteTick();
-    res.json(await snapshotOf(last?.tickTs ?? null, market));
+    res.json(await snapshotOf(last?.tickTs ?? null, market, cexParam(req.query.cex)));
   }));
 
   app.get('/api/snapshot', guard(async (req, res) => {
@@ -118,7 +143,7 @@ export function registerSnapshotApi(app: Express, source: DataSource, store: Sna
     const market = str(req.query.market);
     if (tick === undefined) return res.status(400).json({ error: 'tick query param required (epoch ms or ISO time)' });
     if (market && !marketsForKey(market).length) return res.status(400).json({ error: `unknown market '${market}'` });
-    res.json(await snapshotOf(tick, market));
+    res.json(await snapshotOf(tick, market, cexParam(req.query.cex)));
   }));
 
   app.get('/api/ticks', guard(async (req, res) => {
@@ -135,7 +160,7 @@ export function registerSnapshotApi(app: Express, source: DataSource, store: Sna
     if (!Number.isFinite(size) || size <= 0) return res.status(400).json({ error: 'size query param required' });
     const to = timeParam(req.query.to) ?? Date.now();
     const from = Math.max(timeParam(req.query.from) ?? to - HISTORY_DEFAULT_MS, to - HISTORY_MAX_MS);
-    const rows = await store.history(markets, size, from, to);
+    const rows = await againstCex(await store.history(markets, size, from, to), (r) => r.tickTs, cexParam(req.query.cex), from, to);
     const body: HistoryResponse = { market, sizeUsd: size, points: historyPoints(rows, ruleParam(req.query.rule)) };
     res.json(body);
   }));
@@ -151,7 +176,8 @@ export function registerSnapshotApi(app: Express, source: DataSource, store: Sna
     const span = spanOf(req.query, last.tickTs);
     if ('error' in span) return res.status(400).json(span);
     const { from, to } = span;
-    const [ticks, rows] = await Promise.all([store.ticks(from, to), store.history(markets, null, from, to)]);
+    const [ticks, midRows] = await Promise.all([store.ticks(from, to), store.history(markets, null, from, to)]);
+    const rows = await againstCex(midRows, (r) => r.tickTs, cexParam(req.query.cex), from, to);
     const byTick = new Map<number, HistoryRow[]>(ticks.map((t) => [t.tickTs, []]));
     for (const r of rows) byTick.get(r.tickTs)?.push(r);
     // the dashboard's Venues / Chains selection: the median is taken over the
@@ -177,7 +203,8 @@ export function registerSnapshotApi(app: Express, source: DataSource, store: Sna
     const span = spanOf(req.query, last.tickTs);
     if ('error' in span) return res.status(400).json(span);
     const { from, to } = span;
-    const [ticks, rows] = await Promise.all([store.ticks(from, to), store.history(markets, null, from, to)]);
+    const [ticks, midRows] = await Promise.all([store.ticks(from, to), store.history(markets, null, from, to)]);
+    const rows = await againstCex(midRows, (r) => r.tickTs, cexParam(req.query.cex), from, to);
     const byTick = new Map<number, HistoryRow[]>(ticks.map((t) => [t.tickTs, []]));
     for (const r of rows) byTick.get(r.tickTs)?.push(r);
     const perTick: VenueCell[][] = [...byTick.values()].map((tickRows) => venueCells(tickRows));

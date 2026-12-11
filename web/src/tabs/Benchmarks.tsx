@@ -57,7 +57,7 @@ function SizeTable({ head, rows, sizes, empty, show, hide }: { head: string; row
   );
 }
 
-const FEE_LABEL: Record<CexFeeTier, string> = { none: 'No fee', top: 'Top tier', entry: 'Entry tier' };
+const FEE_LABEL: Record<CexFeeTier, string> = { none: 'No fee', top: 'Top tier', mid: 'Mid tier', entry: 'Entry tier' };
 /** a difference this small is the two quotes being the same route, or noise. */
 const FLAT_BPS = 0.05;
 
@@ -152,7 +152,7 @@ export function BenchmarkSections({ product, span, k }: { product: Product; span
   return (
     <>
       <Panel>
-        <SectionHead title="Value of PropAMMs" right={
+        <SectionHead title="With PropAMMs vs Without PropAMMs" right={
           <MoreInfo label="About the value of propAMMs">
             <div style={{ color: C.text }}>{spanText}</div>
             <div>Each router is quoted twice, back to back: once as usual, and once with its propAMM sources excluded. Each cell is how much propAMMs changed that router's cost, in bps ({unit}, gas included): the cost with propAMMs minus the cost without. <b>Minus</b> (green) means the quote was that much cheaper with propAMMs; <b>plus</b> (red) means it was that much more expensive. Under it are the two costs themselves, with and without.</div>
@@ -164,7 +164,7 @@ export function BenchmarkSections({ product, span, k }: { product: Product; span
       </Panel>
 
       <Panel>
-        <SectionHead title="Router Quotes Against Simulation" right={
+        <SectionHead title="Router quotes vs Simulation" right={
           <MoreInfo label="About router quotes against simulation">
             <div style={{ color: C.text }}>{spanText}</div>
             <div>A router's price is a quote from its API. Right after each quote, the transaction the router built for it is executed in a simulation at the chain's latest state, and the amount that arrives is compared with the amount quoted.</div>
@@ -178,9 +178,9 @@ export function BenchmarkSections({ product, span, k }: { product: Product; span
       </Panel>
 
       <Panel>
-        <SectionHead title="Same Trade on a Centralised Exchange" right={
+        <SectionHead title="Trade vs CEX" right={
           <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <Select label="TAKER FEE" value={tier} options={(['none', 'top', 'entry'] as CexFeeTier[]).map((t) => ({ value: t, label: FEE_LABEL[t] }))} onChange={(v) => setTier(v as CexFeeTier)} />
+            <Select label="TAKER FEE" value={tier} options={(['none', 'top', 'mid', 'entry'] as CexFeeTier[]).map((t) => ({ value: t, label: FEE_LABEL[t] }))} onChange={(v) => setTier(v as CexFeeTier)} />
             <MoreInfo label="About the centralised exchange comparison">
               <div style={{ color: C.text }}>{spanText}</div>
               <div>Each exchange's order book is read at every snapshot and walked at each size: the average price to buy the size and to sell it, against that book's own mid price. That is the spread plus the depth the size uses up, in bps ({unit}).</div>

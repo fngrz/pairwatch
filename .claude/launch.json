@@ -48,7 +48,7 @@
       ],
       "port": 5173,
       "env": {
-        "BACKEND_URL": "https://mpamm.wtf"
+        "BACKEND_URL": "https://pairwatch-production-ac25f37b.up.railway.app"
       }
     }
   ]

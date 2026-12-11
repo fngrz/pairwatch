@@ -1,7 +1,7 @@
 import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
 import {
   PRODUCTS, TICK_INTERVAL_MS, tickFloor, venueCells,
-  type ChainId, type ChainRule, type MetaResponse, type Product, type SnapshotResponse, type VenueCell, type VenueMeta,
+  type CexView, type ChainId, type ChainRule, type MetaResponse, type Product, type SnapshotResponse, type VenueCell, type VenueMeta,
 } from '@shared';
 import { fetchLatest, fetchMeta, fetchSnapshot } from './lib/api';
 import type { Theme } from './theme';
@@ -50,6 +50,11 @@ interface UiState {
   /** the unit every cost is shown in: one trade (the mean of buy and sell),
    *  or the round trip (their sum — twice the per-trade figure). */
   unit: 'trade' | 'round';
+  /** what every cost is measured against. 'book' (the default) = the same
+   *  trade on a centralised exchange with no fee: the mid plus the order
+   *  book's spread and depth at that size. A tier adds that trader's taker
+   *  fee. 'off' = the pure mid, with no size and no fee. */
+  cex: CexView;
 }
 
 interface Dashboard extends UiState {
@@ -92,7 +97,7 @@ export const useDashboard = (): Dashboard => {
 };
 
 export function DashboardProvider({ children }: { children: ReactNode }) {
-  const [ui, setUi] = useState<UiState>({ theme: initialTheme(), product: 'ETH', size: 10000, range: null, venueOff: {}, chainOff: {}, chainRule: 'per-side', unit: 'trade' });
+  const [ui, setUi] = useState<UiState>({ theme: initialTheme(), product: 'GAS', size: 10000, range: null, venueOff: {}, chainOff: {}, chainRule: 'per-side', unit: 'trade', cex: 'book' });
   const [meta, setMeta] = useState<MetaResponse | null>(null);
   const [latest, setLatest] = useState<SnapshotResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -105,22 +110,29 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (pinTs == null) { setPinned(null); return; }
     let live = true;
-    fetchSnapshot(pinTs)
+    fetchSnapshot(pinTs, ui.cex)
       .then((s) => { if (live) setPinned(s.tick ? s : null); })
       .catch(() => { if (live) setPinned(null); });
     return () => { live = false; };
-  }, [pinTs]);
+  }, [pinTs, ui.cex]);
 
+  const cex = ui.cex;
   useEffect(() => {
     let live = true;
+    /** the first load after the reference changed must replace the snapshot even though its tick is the same. */
+    let fresh = true;
     const load = async () => {
       try {
-        const [m, snap] = await Promise.all([fetchMeta(), fetchLatest()]);
+        const [m, snap] = await Promise.all([fetchMeta(), fetchLatest(cex)]);
         if (!live) return;
         setMeta(m);
         // keep the object identity while the tick is unchanged, so memoised
         // view-models are not recomputed every minute for nothing.
-        setLatest((cur) => (cur?.tick?.tickTs === snap.tick?.tickTs && cur?.tick ? cur : snap));
+        // (a change of reference restarts this effect, which starts from a fresh fetch)
+        // (read now: the updater below runs later, after `fresh` has been cleared)
+        const replace = fresh;
+        fresh = false;
+        setLatest((cur) => (!replace && cur?.tick?.tickTs === snap.tick?.tickTs && cur?.tick ? cur : snap));
         lastTick = snap.tick?.tickTs ?? null;
         setError(null);
       } catch (e) {
@@ -143,7 +155,7 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
     };
     void loop();
     return () => { live = false; clearTimeout(t); };
-  }, []);
+  }, [cex]);
 
   const derived = useMemo(() => {
     const venuesById: Record<string, VenueMeta> = {};

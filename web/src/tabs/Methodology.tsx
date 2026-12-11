@@ -58,6 +58,7 @@ export function MethodologyTab() {
         <P>Each price is compared with a <B>reference</B>: the mid price (halfway between the best bid and best ask) on centralised exchanges, read at the timestamp of the chain's block.</P>
         <List items={[
           <>Sources: <B>{sources}</B>. The reference is their <B>median</B>.</>,
+          <>By default the dashboard then adds the <B>spread from the order book</B> at the trade size, so the comparison is with a price you could actually trade at before fees. See Reference Choices below.</>,
           <>A source that sits far from the others is left out. If only one source is available it is used alone, and the snapshot records that.</>,
           <>The reference is expressed in the pair's own terms. A USDC pair is compared with a USDC price, not a USDT one; the difference between stablecoins is real and is taken from live markets.</>,
           <><B>WBTC</B> is adjusted by its market price against BTC.</>,
@@ -140,16 +141,31 @@ export function MethodologyTab() {
         <List items={[
           <><B>The book is walked</B> at each size: the average price to buy the size and to sell it, against that book's own mid price. That is the spread plus the depth the trade uses up.</>,
           <><B>Books used.</B> The deepest dollar book per asset: USDT on Binance and OKX, USD on Coinbase and Kraken.</>,
-          <><B>The taker fee</B> is added on top and depends on the account, so it is a choice on the dashboard: none, the top published tier, or the entry tier. Entry / top, in bps: {Object.entries(CEX_TAKER_FEE_BPS).map(([ex, f]) => `${REF_SOURCE_NAME[ex as keyof typeof REF_SOURCE_NAME]} ${f.entry} / ${f.top}`).join(', ')}. Coinbase's figures are from third-party trackers and are unconfirmed.</>,
+          <><B>The taker fee</B> is added on top and depends on the account, so it is a choice on the dashboard: none, or one of three tiers. <B>Retail</B> is a new account, <B>mid-tier</B> trades about $1M a month, <B>best trader</B> is the top published tier. Retail / mid-tier / best, in bps: {Object.entries(CEX_TAKER_FEE_BPS).map(([ex, f]) => `${REF_SOURCE_NAME[ex as keyof typeof REF_SOURCE_NAME]} ${f.entry} / ${f.mid} / ${f.top}`).join(', ')}. Coinbase's figures are from third-party trackers and are unconfirmed.</>,
           <><B>Not included:</B> deposit and withdrawal costs, and the time they take.</>,
+        ]} />
+      </Section>
+
+      <Section title="Reference Choices">
+        <P>The <B>Reference</B> control sets what every on-chain cost is measured against. Each choice subtracts what the same trade would cost on a centralised exchange, so a negative number means the on-chain trade was cheaper.</P>
+        <List items={[
+          <><B>Default.</B> The mid price plus the spread from the exchange's order book: the book is walked at the trade size, so a buy is compared with the asks and a sell with the bids. No fee is assumed.</>,
+          <><B>Retail, mid-tier and best trader fees.</B> The same, plus that kind of trader's taker fee (see Centralised Exchanges above).</>,
+          <><B>Pure mid.</B> The mid price alone, with no size, no spread and no fee.</>,
+          <><B>How it is combined.</B> For each snapshot, asset, size and side, each exchange's book cost and fee are added, and the median of the four exchanges is taken, since a trader is on one exchange and pays both parts there.</>,
+          <><B>Gas stays in.</B> The on-chain side still includes its gas.</>,
+          <><B>Rankings barely change.</B> Every chain trading the same asset gets the same amount subtracted at a given size. Only comparisons across different assets (the gas-token view) can change order.</>,
+          <><B>Older snapshots.</B> Order books have been stored since 10 December 2026. Snapshots before that have a value only under Pure mid.</>,
+          <><B>Front-end fees are not included.</B> A wallet or app may add its own fee to an on-chain swap; the on-chain figures here are for trading with the venue or router directly.</>,
+          <><B>Raw data.</B> The book walks are stored per snapshot and exchange, and the fee schedules are in a table of their own, so anyone can redo the calculation with different assumptions.</>,
         ]} />
       </Section>
 
       <Section title="From Venues to a Chain">
         <P>The Chain Overview shows one figure per chain and size.</P>
         <List items={[
-          <><B>Best per side</B> (the default): the cheapest venue to buy on and the cheapest venue to sell on, each ranked with its gas, then averaged. The two can be different venues, because a trader buying does not care where selling is cheapest.</>,
-          <><B>Single venue</B>: the one venue with the lowest cost when it fills both sides.</>,
+          <><B>Best venue</B> (the default): the cheapest venue to buy on and the cheapest venue to sell on, each ranked with its gas, then averaged. The two can be different venues, because a trader buying does not care where selling is cheapest. Hovering a cell names both venues and shows each one's cost.</>,
+          <><B>Same venue</B>: the one venue with the lowest cost when it fills both sides. The chain's figure then equals the cheapest row in the Venue Overview.</>,
           <><B>Pairs.</B> Chains are compared per asset, because the exact pair differs between chains (ETH/USDC on one, ETH/USDT on another). Each venue is still measured against the reference for its own pair.</>,
           <><B>Over a date range</B> the figure is the <B>median</B> of each snapshot's chain cost, so one lucky moment cannot flatter a chain. A chain that filled the size in fewer than half the snapshots shows no value.</>,
         ]} />

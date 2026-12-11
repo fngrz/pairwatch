@@ -1,4 +1,4 @@
-import type { BenchQuote, ChainId, SnapshotQuote, TickChain, TickInfo } from '@shared';
+import type { BenchQuote, BenchRole, ChainId, SnapshotQuote, TickChain, TickInfo } from '@shared';
 
 /**
  * Snapshot storage — where ticks live. The collector writes one tick every
@@ -42,7 +42,7 @@ export interface SnapshotStore {
    *  size, or every size when `sizeUsd` is null. */
   history(markets: readonly string[], sizeUsd: number | null, from: number, to: number): Promise<HistoryRow[]>;
   /** every comparison row of the complete ticks in [from, to]. */
-  bench(from: number, to: number): Promise<BenchQuote[]>;
+  bench(from: number, to: number, role?: BenchRole): Promise<BenchQuote[]>;
 }
 
 /** In-process store: DATA_SOURCE=sim and unit tests. */
@@ -97,9 +97,9 @@ export class MemoryStore implements SnapshotStore {
     return out;
   }
 
-  async bench(from: number, to: number): Promise<BenchQuote[]> {
+  async bench(from: number, to: number, role?: BenchRole): Promise<BenchQuote[]> {
     const out: BenchQuote[] = [];
-    for (const info of await this.ticks(from, to)) for (const r of this.data.get(info.tickTs)!.bench ?? []) out.push({ ...r, tickTs: info.tickTs });
+    for (const info of await this.ticks(from, to)) for (const r of this.data.get(info.tickTs)!.bench ?? []) if (!role || r.role === role) out.push({ ...r, tickTs: info.tickTs });
     return out;
   }
 }

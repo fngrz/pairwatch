@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { benchmarks, cexFeeBps, noPropId, type BenchQuote, type SnapshotQuote } from '@shared';
+import { CEX_TAKER_FEE_BPS, benchmarks, cexCosts, cexFeeBps, noPropId, versusCex, type BenchQuote, type SnapshotQuote } from '@shared';
 import { cexRows, walkBook } from '../cex-depth.js';
 import { netOfReference, toSnapshotRows } from '../collector/rows.js';
 import { JUPITER_PROPAMMS, KYBERSWAP_PROPAMMS, ZEROEX_PROPAMMS, propAmmShare, propShareOfVenue } from '../venues/aggregator/propamm.js';
@@ -150,5 +150,48 @@ describe('centralised exchange order books', () => {
     expect(cex[0].cells[100].costBps).toBeCloseTo(100);
     expect(cexFeeBps('binance', 'none')).toBe(0);
     expect(cexFeeBps('binance', 'entry')).toBe(10);
+    expect(cexFeeBps('kraken', 'mid')).toBe(18);
+  });
+});
+
+describe('compare with CEX', () => {
+  // two exchanges with different books: the cost of 1 unit is 100 bps on one, 300 on the other
+  const tight = { bids: [[99, 50]] as [number, number][], asks: [[101, 50]] as [number, number][] };
+  const wide = { bids: [[97, 50]] as [number, number][], asks: [[103, 50]] as [number, number][] };
+  const books = [...cexRows('binance', 'ETH/USDT', tight, [100]), ...cexRows('kraken', 'ETH/USD', wide, [100])];
+  it('the order book alone: the median across exchanges of each one\'s walked cost, per side', () => {
+    const c = cexCosts(books, 'book');
+    expect(c.get('ETH|100|buy')).toBeCloseTo(200); // median of 100 and 300
+    expect(c.get('ETH|100|sell')).toBeCloseTo(200);
+  });
+  it('a tier adds EACH exchange\'s own fee before the median is taken', () => {
+    const c = cexCosts(books, 'entry');
+    const want = (100 + CEX_TAKER_FEE_BPS.binance.entry + 300 + CEX_TAKER_FEE_BPS.kraken.entry) / 2;
+    expect(c.get('ETH|100|buy')).toBeCloseTo(want);
+  });
+  it('a size the book could not fill does not count', () => {
+    const c = cexCosts(cexRows('binance', 'ETH/USDT', tight, [1_000_000]), 'book');
+    expect(c.size).toBe(0);
+  });
+  it('an on-chain row loses its side\'s CEX cost; negative means on-chain was cheaper; gas is untouched', () => {
+    const costs = new Map([['ETH|1000|buy', 5], ['ETH|1000|sell', 7]]);
+    const [buy, sell] = versusCex([row({ side: 'buy', costBps: 3, gasBps: 0.4 }), row({ side: 'sell', costBps: 9, gasBps: 0.4 })], costs);
+    expect(buy.costBps).toBeCloseTo(-2);
+    expect(sell.costBps).toBeCloseTo(2);
+    expect(buy.gasBps).toBe(0.4);
+  });
+  it('a wrapped asset is compared with its underlying asset\'s book', () => {
+    const [r] = versusCex([row({ market: 'WBTC/USDC', costBps: 4 })], new Map([['BTC|1000|buy', 1]]));
+    expect(r.costBps).toBeCloseTo(3);
+  });
+  it('with no book for its asset and size, a row has no value and says why — never the mid figure', () => {
+    const [r] = versusCex([row({ costBps: 3 })], new Map());
+    expect(r.costBps).toBeNull();
+    expect(r.status).toBe('no_reference');
+    expect(r.reason).toMatch(/order book/);
+  });
+  it('a row that had no cost stays as it was', () => {
+    const empty = row({ costBps: null, status: 'no_quote', reason: 'no route' });
+    expect(versusCex([empty], new Map())[0]).toBe(empty);
   });
 });

@@ -743,6 +743,11 @@ export interface ChainCell {
    *  one-venue rule, and whenever one venue is cheapest on both sides. */
   sellVenueId: string | null;
   sellMarket: string | null;
+  /** what each of those two venues costs on ITS side, gas included (last
+   *  snapshot only): `cost` is their mean, so the cell can show the two
+   *  figures it is made of. null when windowed. */
+  buyCost: number | null;
+  sellCost: number | null;
   /** the gas part of `cost`, bps (windowed: the median of the best venue's gas). */
   gasBps: number | null;
   /** windowed only: snapshots in which the chain filled this size / snapshots
@@ -850,6 +855,7 @@ export function chainMatrix(
         chain, sizeUsd: size,
         cost: best?.cost ?? null, venueId: best?.buy.venueId ?? null, market: best?.buy.market ?? null,
         sellVenueId: best?.sell.venueId ?? null, sellMarket: best?.sell.market ?? null,
+        buyCost: best?.buy.buyCost ?? null, sellCost: best?.sell.sellCost ?? null,
         gasBps: best?.gasBps ?? null, rank: null, deltaBest: null, reason,
       };
     }
@@ -903,7 +909,7 @@ export function windowMatrix(
       }
       out[chain][size] = {
         chain, sizeUsd: size,
-        cost: enough ? percentile(costs, 0.5) : null, venueId: null, market: null, sellVenueId: null, sellMarket: null,
+        cost: enough ? percentile(costs, 0.5) : null, venueId: null, market: null, sellVenueId: null, sellMarket: null, buyCost: null, sellCost: null,
         gasBps: enough && gases.length ? percentile(gases, 0.5) : null,
         filled: costs.length, total, rank: null, deltaBest: null, reason,
       };
@@ -1060,23 +1066,94 @@ export interface MetaResponse {
 // ──────────────────────────────────────────────────────────────────────────
 
 /**
- * Taker fee per exchange, in bps of the trade, at the entry tier (a new
- * account) and the top published volume tier. The CEX rows are stored WITHOUT
- * a fee; the dashboard adds the chosen tier's. Read 2026-12-04:
- *  - Binance: 10 / 2.3 (VIP 9, no BNB discount) — binance.com/en/fee/schedule.
- *  - Kraken Pro: 80 / 5 ($500M+) — kraken.com/pro/fees.
- *  - OKX: 10 / 2 (VIP 8) — OKX's fee-adjustment notice of 2026-09-09.
- *  - Coinbase Advanced: 90 / 2 ($1B+) — third-party trackers only; Coinbase
- *    shows its schedule to logged-in users, so this pair is UNCONFIRMED.
+ * Taker-fee schedules, in bps of the trade, at three kinds of account: a new
+ * one (`entry`), one trading about $1M a month (`mid`), and the top published
+ * volume tier (`top`). CEX rows are stored WITHOUT a fee; a view adds a tier's.
+ * Also written to the `cex_fees` table at boot, for anyone redoing the maths.
+ * Read 2026-12-11 (the entry and top figures first on 2026-12-04):
+ *  - Binance: binance.com/en/fee/schedule, no BNB discount. VIP 1 ($1M) pays
+ *    the same 10 bps as a regular account; VIP 9 pays 2.3.
+ *  - Kraken Pro: kraken.com/pro/fees — tier 1, tier 9 ($1M+), tier 17 ($500M+).
+ *  - OKX: its fee-adjustment notice of 2026-09-09 — Regular, VIP 1, VIP 8.
+ *  - Coinbase Advanced (US): third-party trackers only — Coinbase shows its
+ *    schedule to signed-in users — so its row is UNCONFIRMED.
  */
-export const CEX_TAKER_FEE_BPS: Record<RefSource, { entry: number; top: number }> = {
-  binance: { entry: 10, top: 2.3 },
-  coinbase: { entry: 90, top: 2 },
-  okx: { entry: 10, top: 2 },
-  kraken: { entry: 80, top: 5 },
+export const CEX_FEE_TIERS = ['entry', 'mid', 'top'] as const;
+export type CexTier = (typeof CEX_FEE_TIERS)[number];
+export interface CexFeeSchedule {
+  source: string;
+  readOn: string;
+  /** false = not read from the exchange's own page. */
+  confirmed: boolean;
+  tiers: Record<CexTier, { bps: number; volume: string }>;
+}
+export const CEX_FEE_SCHEDULE: Record<RefSource, CexFeeSchedule> = {
+  binance: { source: 'binance.com/en/fee/schedule', readOn: '2026-12-11', confirmed: true,
+    tiers: { entry: { bps: 10, volume: 'under $1M' }, mid: { bps: 10, volume: '$1M+ (VIP 1)' }, top: { bps: 2.3, volume: '$4B+ (VIP 9)' } } },
+  coinbase: { source: 'third-party trackers of the US Advanced schedule', readOn: '2026-12-11', confirmed: false,
+    tiers: { entry: { bps: 90, volume: 'under $10K' }, mid: { bps: 10, volume: '$1M+ (VIP 1)' }, top: { bps: 2, volume: '$1B+ (VIP 8)' } } },
+  okx: { source: 'okx.com fee-adjustment notice, 2026-09-09', readOn: '2026-12-11', confirmed: true,
+    tiers: { entry: { bps: 10, volume: 'under $1M' }, mid: { bps: 8, volume: '$1M+ (VIP 1)' }, top: { bps: 2, volume: '$1B+ (VIP 8)' } } },
+  kraken: { source: 'kraken.com/pro/fees', readOn: '2026-12-11', confirmed: true,
+    tiers: { entry: { bps: 80, volume: 'under $2.5K' }, mid: { bps: 18, volume: '$1M+ (tier 9)' }, top: { bps: 5, volume: '$500M+ (tier 17)' } } },
 };
-export type CexFeeTier = 'none' | 'top' | 'entry';
+/** the fee alone, per exchange and tier. */
+export const CEX_TAKER_FEE_BPS = Object.fromEntries(REF_SOURCES.map((ex) => [ex, {
+  entry: CEX_FEE_SCHEDULE[ex].tiers.entry.bps, mid: CEX_FEE_SCHEDULE[ex].tiers.mid.bps, top: CEX_FEE_SCHEDULE[ex].tiers.top.bps,
+}])) as Record<RefSource, Record<CexTier, number>>;
+export type CexFeeTier = 'none' | CexTier;
 export const cexFeeBps = (exchange: RefSource, tier: CexFeeTier): number => (tier === 'none' ? 0 : CEX_TAKER_FEE_BPS[exchange][tier]);
+
+/**
+ * "Compare with CEX" (user decision 2026-12-11): the dashboard's default
+ * reference stays the CEX MID, which has no size and no fee. A view may
+ * instead measure every on-chain figure against what the same trade costs on
+ * a centralised exchange: `book` = the order book walked at that size, no
+ * fee; a tier = the book plus that tier's taker fee. 'off' = the mid.
+ */
+export type CexView = 'off' | 'book' | CexTier;
+export const CEX_VIEWS: readonly CexView[] = ['off', 'book', 'top', 'mid', 'entry'];
+
+/**
+ * What one trade costs on a centralised exchange at one snapshot, per asset,
+ * size and side, in bps over the mid: for each exchange, the book walked at
+ * that size on that side (its stored `costBps`, against the book's own mid)
+ * plus the exchange's fee for the view; then THE MEDIAN ACROSS EXCHANGES — a
+ * trader is on one exchange and pays both parts there. Only full fills count.
+ * Keyed `${asset}|${sizeUsd}|${side}`; `rows` are one snapshot's `cex` rows.
+ */
+export function cexCosts(rows: readonly Pick<BenchQuote, 'venueId' | 'market' | 'sizeUsd' | 'side' | 'costBps' | 'status' | 'role'>[], view: Exclude<CexView, 'off'>): Map<string, number> {
+  const by = new Map<string, number[]>();
+  for (const r of rows) {
+    if (r.role !== 'cex' || r.status !== 'ok' || r.costBps == null) continue;
+    const exchange = r.venueId.replace(/^cex-/, '') as RefSource;
+    if (!CEX_FEE_SCHEDULE[exchange]) continue;
+    const k = `${r.market.split('/')[0]}|${r.sizeUsd}|${r.side}`;
+    const list = by.get(k) ?? [];
+    list.push(r.costBps + (view === 'book' ? 0 : CEX_TAKER_FEE_BPS[exchange][view]));
+    by.set(k, list);
+  }
+  const out = new Map<string, number>();
+  for (const [k, xs] of by) out.set(k, medianOf(xs)!);
+  return out;
+}
+
+/**
+ * The same rows, measured against the CEX cost instead of the mid: each
+ * side's `costBps` has that side's CEX cost taken off, so a NEGATIVE figure
+ * means the on-chain trade was cheaper than the centralised one. Gas is
+ * untouched (the on-chain trade still pays it). A row with a cost but no CEX
+ * figure for its asset, size and side loses its cost and says why — it is
+ * never left measured against the mid among rows that are not.
+ */
+export function versusCex<T extends SnapshotQuote>(rows: readonly T[], costs: ReadonlyMap<string, number>): T[] {
+  return rows.map((r) => {
+    if (r.costBps == null) return r;
+    const cex = costs.get(`${pairOf(r.market)?.base ?? ''}|${r.sizeUsd}|${r.side}`);
+    if (cex === undefined) return { ...r, costBps: null, status: 'no_reference' as const, reason: 'no centralised-exchange order book was stored for this asset and size at this snapshot' };
+    return { ...r, costBps: r.costBps - cex };
+  });
+}
 
 /** the id of a router's "without propAMMs" comparison venue. */
 export const noPropId = (venueId: string): string => `${venueId}-noprop`;
@@ -1137,11 +1214,11 @@ export interface BenchmarksResponse {
   cex: CexRow[];
 }
 
-const medianOf = (xs: readonly number[]): number | null => {
+function medianOf(xs: readonly number[]): number | null {
   if (!xs.length) return null;
   const a = [...xs].sort((x, y) => x - y);
   return (a[(a.length - 1) >> 1] + a[a.length >> 1]) / 2;
-};
+}
 
 /** a path label crossed a propAMM when any venue on it is one (the labels are
  *  the router's own; `isPropAmm` is the router's list). */
